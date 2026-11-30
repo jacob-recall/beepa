@@ -29,6 +29,11 @@ under `.beepa-timestamp-repair/<run>/`. This directory contains private state,
 is ignored by Git, and is restricted to the owner. It does not copy message
 bodies into the journal or rewrite original Matrix events.
 
+For a remote master, add `--workers 4` (up to 8) to each command to check
+independent mapped components concurrently. Target validation and fresh sharing
+checks are unchanged. Each worker has its own read-only mapping connection;
+journal updates remain serialized and durable before every correction write.
+
 The tool pages native history only for already-mapped chats and matches exact
 native IDs through `imessage/state.db`'s `event_map`/`inbound_component` and
 uplink destination mappings. It corrects local display timestamps and currently
@@ -37,6 +42,38 @@ revoking mappings, unavailable sources and missing destination events are not
 recreated. Incomplete pagination is reported. Repeating the tool skips already
 correct metadata. Rerun after pending archive deliveries complete if any
 destination mapping was unavailable. Reload the interfaces after repair.
+
+## Refused native attachments
+
+The native CLI can return `file:` URLs as well as `asset:` URLs. The bridge
+decodes local file URLs and still applies its realpath allowlist. Remote file
+hosts and paths outside the allowlist remain refused.
+
+For an existing installation, audit the retained refused-component receipts:
+
+```sh
+python3 imessage/repair_attachments.py --root <installation-root>
+```
+
+Review the counts and proposed native-media allowlist additions. Apply when
+either recoveries or allowlist additions are proposed, including installations
+with no recoverable historical attachments yet. To apply, stop **only this account's** iMessage launch agent,
+run the command with `--apply`, and restart the same agent even if repair fails.
+Use the detected installed label (`org.beepa.imessage-daemon` or its legacy
+equivalent), owner UID and existing plist; do not reinstall or rebuild the CLI.
+
+The apply command requires the agent stopped. It backs up both SQLite stores
+and the daemon configuration, journals each stable component transaction under
+`.beepa-repair-verification/`, and adds only the current user's native
+`Library/Messages/Attachments` and `Library/Messages/StickerCache` directories
+to the existing allowlist. It retries exact refused components only in existing,
+currently shared, live rooms, preserving native dates and confirmed receipts.
+It does not create rooms, change sharing, send native messages or reset ledgers.
+
+Rerun the audit afterward and check each recovered component's local event and
+current master delivery mapping. Native loading/unavailable files and private
+or retired destinations remain skipped. This tool does not force an iCloud
+download or claim that older, never-imported native history is complete.
 
 ## Peer compatibility contract
 

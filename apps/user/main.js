@@ -1,3 +1,4 @@
+import { resolveLoginName } from '../../shared/installation.js';
 // Relocated verbatim from hub/site/app.js (PLAN-MASTER-SYNC-IMPL P1.2).
 // Shared ES module. Logic unchanged; only import/export + shared-state (S) access added.
 
@@ -63,7 +64,7 @@ function forgetSession() {
 async function signIn(user, pass) {
   const body = {
     type: 'm.login.password',
-    identifier: { type: 'm.id.user', user },
+    identifier: { type: 'm.id.user', user: resolveLoginName(user) },
     password: pass,
     initial_device_display_name: 'Bridge Hub',
   };
@@ -327,7 +328,7 @@ async function enterApp() {
 }
 
 // ---- wiring ----
-document.addEventListener('DOMContentLoaded', () => {
+function initializeApp() {
   $('btn-signin').addEventListener('click', async () => {
     const err = $('signin-error');
     err.classList.add('hidden');
@@ -415,4 +416,12 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (e) {}
     showAuth(false);
   })();
-});
+}
+
+// The instance entry point imports this module dynamically, possibly after
+// DOMContentLoaded. Initialize immediately when the document is already ready.
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initializeApp, { once: true });
+} else {
+  initializeApp();
+}

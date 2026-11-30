@@ -1,7 +1,9 @@
 # Google Messages connection helper
 
 `connect.py` provides the provisioning transport and CLI; `connect_server.py`
-serves the local Beepa UI on exactly `127.0.0.1:8020`. `run-connect.sh` runs it
+serves the local Beepa UI on `127.0.0.1:8020` by default. Isolated installations
+set `BEEPA_GMESSAGES_PORT` and `BEEPA_APP_PORT` through their owning LaunchAgent;
+`helper_config.py` validates these ports. `run-connect.sh` runs it
 under launchd. Read the installed plist to find its actual label and paths.
 
 ## Connection flow
@@ -34,8 +36,8 @@ that same input with a hidden prompt. No browser automation is required.
 
 ## Security invariants
 
-1. Every POST checks Origin (only `http://127.0.0.1:8011` or
-   `http://localhost:8011`), JSON Content-Type and `X-Beepa-Connect: 1` before
+1. Every POST checks Origin (only `http://127.0.0.1:<app-port>` or
+   `http://localhost:<app-port>`, default 8011), JSON Content-Type and `X-Beepa-Connect: 1` before
    reading the body or calling the bridge. Missing, null or foreign origins
    fail closed. CORS preflights allow only those origins and known endpoints.
 2. Bodies are limited to 64 KiB and read with a deadline. Only one local login

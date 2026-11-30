@@ -595,6 +595,8 @@ def _extract_json(raw):
     raise ValueError("engine JSON result missing")
 
 def cli_json(*args, timeout=60):
+    if CFG.get('receive_only') and (not args or args[0] not in ('chats', 'chat', 'messages', 'message', 'current-user', 'state', 'version')):
+        raise RuntimeError('receive_only: native mutation refused')
     argv = [CLI, "--no-events", "--json", *args]
     p = _runner(argv, capture_output=True, timeout=timeout, shell=False)
     if p.returncode != 0:
@@ -616,6 +618,8 @@ class EngineOutcome:
 
 def _engine_mut(args, timeout):
     """Keep the signed CLI's own authorization preflight; no Python TCC gate."""
+    if CFG.get('receive_only'):
+        return EngineOutcome('refused', 'receive_only')
     try:
         p = _runner([CLI, "--json", *args], capture_output=True, timeout=timeout, shell=False)
     except subprocess.TimeoutExpired:
@@ -793,7 +797,13 @@ def publish_native_receipts():
 
 # ---------------------------------------------------------------- attachments (M-4)
 def decode_asset_url(src):
-    """Engine srcURL: asset://$accountID/<hex-encoded absolute path>."""
+    """Decode native file/asset URLs; callers still enforce realpath allowlists."""
+    if str(src).startswith("file:"):
+        parsed = urllib.parse.urlsplit(str(src))
+        if parsed.netloc not in ("", "localhost") or parsed.query or parsed.fragment:
+            return None
+        path = urllib.parse.unquote(parsed.path)
+        return path if path.startswith("/") and "\0" not in path else None
     m = re.match(r"^asset://[^/]+/([0-9a-fA-F]+)$", str(src))
     if not m:
         return None
@@ -1139,6 +1149,8 @@ def process_native_read_request(ev):
 
 
 def cli_read_change(action, chat_id, marked_unread=False):
+    if CFG.get('receive_only'):
+        raise RuntimeError('receive_only: native mutation refused')
     # Pinned v0.24.4 returns Void for both commands, not a JSON value. A zero
     # exit is only acceptance; process_native_read_request verifies the chat.
     if action not in ('read', 'unread') or not chat_id:
@@ -1153,13 +1165,31 @@ def cli_read_change(action, chat_id, marked_unread=False):
         raise RuntimeError('native read command failed')
 
 
+def all_chat_pages():
+    """Read native inbox pages without dropping older conversations."""
+    items, seen_ids, seen_cursors = [], set(), set()
+    args = ()
+    while True:
+        page = cli_json("chats", *args)
+        if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+            raise ValueError("invalid chat page")
+        for chat in page["items"]:
+            if isinstance(chat, dict) and chat.get("id") not in seen_ids:
+                seen_ids.add(chat.get("id"))
+                items.append(chat)
+        if not page.get("hasMore"):
+            return items
+        cursor = page.get("oldestCursor")
+        if not cursor or str(cursor) in seen_cursors:
+            raise ValueError("chat pagination did not advance")
+        seen_cursors.add(str(cursor))
+        args = ("--before", str(cursor))
+
+
 def poll_once():
     _backfill_posted[0] = 0  # throughput budget per pass, never a lifetime ceiling
     read_generation = _native_read_generation[0]
-    data = cli_json("chats")
-    items = data.get("items") if isinstance(data, dict) else None
-    if not isinstance(items, list):
-        raise ValueError('invalid source chats')
+    items = all_chat_pages()
     present_chats = {str(c['id']) for c in items if isinstance(c, dict) and c.get('id')}
     _poll_failed_chats.intersection_update(present_chats)
     with DBLOCK:
@@ -1352,7 +1382,7 @@ def _relay_message(chat_id, room, chat_name, is_group, m):
         # fallback, never an on-disk path that may change after redownload.
         key = "attachment:" + str(att.get("id") or index)
         previous = component_get(room, mid, key)
-        if previous:
+        if previous and previous[1] != "refused_invalid_path":
             primary_event = previous[0] or primary_event
             continue
         path = decode_asset_url(att.get("srcURL") or "")

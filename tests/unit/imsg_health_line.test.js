@@ -4,9 +4,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { helperBase } from '../../shared/installation.js';
 const src = fs.readFileSync(new URL('../../shared/ui/connections.js', import.meta.url), 'utf8')
   .replace(/^import[\s\S]*?;\n/gm, '').replace(/^export \{[\s\S]*?\};/m, '');
-const ctx = vm.createContext({ setTimeout, JSON, Math, Date, sanitizeLine: s => s });
+const ctx = vm.createContext({ setTimeout, JSON, Math, Date, helperBase, sanitizeLine: s => s });
 vm.runInContext(src, ctx);
 const now = 1_000_000 * 1000;
 const line = 'Delivery journal: ' + JSON.stringify({ inbound: {}, outbound: { confirmed: 7, ignored: 147, refused: 2 }, last_outbound_ts: 1_000_000 - 90, last_inbound_ts: 1_000_000 - 7200, chats_mapped: 6 });

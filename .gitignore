@@ -92,9 +92,30 @@ session-connect/logs/
 # macOS Contacts importer logs (launchd) — counts only, but keep runtime
 # logs out of git regardless (the store itself is covered by *.db)
 agents/contacts/logs/
+
+# New installations project these runtime directories as symlinks.
+# A trailing slash ignores directories only, not their symlink projections.
+/synapse
+/whatsapp
+/meta
+/gmessages
+/linkedin
+/twitter
+/.beepa-update
+/.beepa-config
+/.beepa-venvs
+/master/synapse
+/master/runtime
+/master/.beepa-config
+/imessage/bin
+/imessage/tmp
 .beepa-timestamp-repair/
 
 # Manager notification secrets, database and optional push runtime.
 /master/notifications.local/
 /master/.notifications-venv/
 /master/control.local/
+
+
+# Private repair evidence and database backups.
+.beepa-repair-verification/

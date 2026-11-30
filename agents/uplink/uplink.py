@@ -3670,11 +3670,15 @@ class Uplink(durable_sync.DurableSync):
                         self.mark_revoking(rid)
                     return
         for local_room_id, room in join.items():
+            changed = [e for e in (room.get("account_data") or {}).get("events", [])
+                       if e.get("type") == consent.SHARE_OVERRIDE_TYPE]
+            # New sharing decisions should not wait for the periodic snapshot.
+            # Reconciliation still evaluates the explicit per-room consent.
+            if changed:
+                self._last_reconcile = float("-inf")
             row = self.mirror_for(local_room_id)
             if not row:
                 continue
-            changed = [e for e in (room.get("account_data") or {}).get("events", [])
-                       if e.get("type") == consent.SHARE_OVERRIDE_TYPE]
             if changed and consent.resolved_level(changed[-1].get("content"), policy) not in ("share", "direct"):
                 self.mark_revoking(local_room_id)
                 continue

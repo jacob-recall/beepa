@@ -29,7 +29,7 @@ services:
     volumes:
       - ./synapse:/data
     ports:
-      - "127.0.0.1:8008:8008"
+      - "127.0.0.1:${BEEPA_SYNAPSE_PORT:-8008}:8008"
     depends_on:
       postgres:
         condition: service_healthy
@@ -154,7 +154,7 @@ services:
       - ./element/config.json:/app/config.json:ro
       - ./element/nginx-default.conf.template:/etc/nginx/templates/default.conf.template:ro
     ports:
-      - "127.0.0.1:8009:80"
+      - "127.0.0.1:${BEEPA_ELEMENT_PORT:-8009}:80"
     # opt-in escape hatch for media/group-admin/debug — `docker compose --profile escape up -d element`
     profiles: ["escape"]
 

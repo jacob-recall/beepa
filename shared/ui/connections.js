@@ -327,7 +327,7 @@ function confirmModal(title, text, typed) {
 }
 
 // ---- one-click Google Messages connect (loopback helper on :8020) ----------
-// The helper is a local-only service that reads Chrome cookies + drives the
+// The helper is a local-only service that reuses saved sessions + drives the
 // bridge login on the browser's behalf. We reach it with fetch() (NOT api(),
 // which targets the Matrix homeserver). The custom X-Beepa-Connect header +
 // application/json content-type force a CORS preflight, and the helper only
@@ -335,72 +335,106 @@ function confirmModal(title, text, typed) {
 const GMSG_CONNECT_BASE = 'http://127.0.0.1:8020';
 const GMSG_CONNECT_HEADERS = { 'Content-Type': 'application/json', 'X-Beepa-Connect': '1' };
 
-async function runGmessagesConnect(btn, out, fallback) {
+async function runGmessagesConnect(btn, out, fallback, session = null) {
   btn.disabled = true;
   fallback.classList.add('hidden');
   out.replaceChildren();
-  // Open the Google sign-in tab first, so session cookies exist for the helper
-  // to read. noopener: the new tab gets no handle back to this window.
-  window.open('https://messages.google.com/web/', '_blank', 'noopener');
-
-  // 1. Ask the helper to start the login (reads cookies, calls the bridge).
-  let start;
+  out.appendChild(el('p', 'muted', 'Checking your Google Messages connection…'));
+  const request = async (step, body) => {
+    const response = await fetch(GMSG_CONNECT_BASE + '/connect/gmessages/' + step,
+      { method: 'POST', headers: GMSG_CONNECT_HEADERS, body: JSON.stringify(body) });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(sanitize(String(result.error || 'Google Messages connection failed.')));
+    return result;
+  };
   try {
-    const r = await fetch(GMSG_CONNECT_BASE + '/connect/gmessages/start',
-      { method: 'POST', headers: GMSG_CONNECT_HEADERS, body: '{}' });
-    start = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      const msg = (start && start.error) ? String(start.error) : '';
-      if (/google session/i.test(msg)) {
-        out.appendChild(el('p', 'muted',
-          'Finish signing into Google in the tab that opened, then click Sign in & connect again.'));
-      } else {
-        out.appendChild(el('p', 'error',
-          sanitizeLine(msg) || 'Could not start Google Messages login.'));
-      }
-      btn.disabled = false;
+    let result = await request(session === null ? 'start' : 'session',
+      session === null ? {} : { session });
+    session = null;
+    out.replaceChildren();
+    if (result.status === 'session_required') {
+      out.appendChild(el('p', 'muted',
+        'Google needs a fresh sign-in. Open a private Firefox window, sign into one Google account using the link below, and stay on that page.'));
+      const signInURL = 'https://accounts.google.com/AccountChooser?continue=https://messages.google.com/web/config';
+      const address = el('input', '');
+      address.type = 'text';
+      address.readOnly = true;
+      address.value = signInURL;
+      address.setAttribute('aria-label', 'Google sign-in URL for a private window');
+      address.style.width = '100%';
+      out.appendChild(address);
+      const copyLink = el('button', '', 'Copy sign-in link');
+      copyLink.addEventListener('click', async () => {
+        try { await navigator.clipboard.writeText(signInURL); copyLink.textContent = 'Link copied'; }
+        catch { address.focus(); address.select(); }
+      });
+      out.appendChild(copyLink);
+      out.appendChild(el('p', 'muted',
+        'A page of JSON is expected after sign-in. Keep that page open. If it lists multiple accounts, use a fresh private session signed into only the account you want to connect.'));
+      out.appendChild(el('p', 'muted',
+        'Open Developer Tools → Network, reload, then right-click the config request and choose Copy → Copy as cURL (bash). Paste the copied request below, not the JSON displayed on the page. Beepa uses it only to connect; it is not a chat message.'));
+      const input = el('textarea', '');
+      input.setAttribute('aria-label', 'Private Google session request');
+      input.setAttribute('autocomplete', 'off');
+      input.spellcheck = false;
+      input.maxLength = 60000;
+      input.rows = 3;
+      out.appendChild(input);
+      const inputError = el('p', 'error');
+      out.appendChild(inputError);
+      const submit = el('button', 'primary', 'Continue connection');
+      submit.addEventListener('click', () => {
+        const value = input.value.trim();
+        if (!value) { input.focus(); return; }
+        if (value.startsWith('[')) {
+          inputError.textContent = 'That is the page response. Copy the config request from the Network panel as cURL; the copied text should start with curl.';
+          input.value = '';
+          input.focus();
+          return;
+        }
+        input.value = '';
+        runGmessagesConnect(btn, out, fallback, value);
+      });
+      out.appendChild(submit);
       return;
     }
-  } catch (e) {
-    // The helper is not running / not reachable — offer the CLI fallback.
-    fallback.classList.remove('hidden');
-    btn.disabled = false;
-    return;
-  }
-
-  // 2. Show the emoji to tap on the phone.
-  out.replaceChildren();
-  out.appendChild(el('p', 'muted', 'On your phone, open Google Messages and tap this emoji:'));
-  const emojiEl = el('div', 'gmsg-emoji', sanitizeLine(start && start.emoji ? String(start.emoji) : ''));
-  emojiEl.style.cssText = 'font-size:32px;line-height:1.2;margin:6px 0;';
-  out.appendChild(emojiEl);
-  out.appendChild(el('p', 'muted', 'Waiting for you to tap it…'));
-
-  // 3. Wait for the tap (the helper blocks on the bridge, up to ~2 min).
-  let wait;
-  try {
-    const r = await fetch(GMSG_CONNECT_BASE + '/connect/gmessages/wait',
-      { method: 'POST', headers: GMSG_CONNECT_HEADERS, body: '{}' });
-    wait = await r.json().catch(() => ({}));
-  } catch (e) {
+    if (result.status === 'waiting' && result.emoji) {
+      out.appendChild(el('p', 'muted', 'On your phone, open Google Messages and tap this emoji:'));
+      const emoji = el('div', 'gmsg-emoji', sanitizeLine(String(result.emoji)));
+      emoji.style.cssText = 'font-size:32px;line-height:1.2;margin:6px 0;';
+      out.appendChild(emoji);
+      out.appendChild(el('p', 'muted', 'Waiting for confirmation on your phone…'));
+      result = await request('wait', {});
+    }
     out.replaceChildren();
-    out.appendChild(el('p', 'error', 'Lost contact with the connect helper. Click Sign in & connect to retry.'));
+    if (result.status !== 'complete') throw new Error('Google Messages did not finish connecting. Try again.');
+    const account = result.account ? ' as ' + sanitizeLine(String(result.account)) : '';
+    out.appendChild(el('p', '', 'Connected' + account + '. Your chats will sync shortly.'));
+    await refreshGmessagesStatus();
+  } catch (error) {
+    out.replaceChildren();
+    if (error instanceof TypeError) {
+      out.appendChild(el('p', 'error', 'Could not reach the connection helper. Check that Beepa is running.'));
+      fallback.classList.remove('hidden');
+    } else {
+      out.appendChild(el('p', 'error', sanitize(error.message) || 'Google Messages connection failed.'));
+    }
+  } finally {
+    session = null;
     btn.disabled = false;
-    return;
   }
+}
 
-  out.replaceChildren();
-  if (wait && wait.status === 'complete') {
-    const acct = wait.account ? (' as ' + sanitizeLine(String(wait.account))) : '';
-    out.appendChild(el('p', '', 'Connected' + acct + '. Your chats will sync shortly.'));
-    sendCmd('gmessages', 'list-logins');   // refresh the pill → CONNECTED
-  } else {
-    out.appendChild(el('p', 'muted',
-      (wait && wait.status === 'timeout')
-        ? 'Timed out waiting for the emoji tap. Click Sign in & connect to try again.'
-        : 'Login did not complete. Click Sign in & connect to try again.'));
+async function refreshGmessagesStatus() {
+  try {
+    const response = await fetch(GMSG_CONNECT_BASE + '/connect/gmessages/status',
+      { method: 'POST', headers: GMSG_CONNECT_HEADERS, body: '{}' });
+    const data = await response.json();
+    if (!response.ok || !Array.isArray(data.logins)) throw new Error('status unavailable');
+    updateCardStatus(data.logins, 'gmsg-status');
+  } catch {
+    updateCardStatus([{ name: '', state: 'UNKNOWN_ERROR' }], 'gmsg-status');
   }
-  btn.disabled = false;
 }
 
 // ---- one-click Instagram / LinkedIn / X connect (loopback helper on :8021) --
@@ -695,11 +729,9 @@ function buildConnections() {
   holder.appendChild(im);
   startImsgHealthLoop();
 
-  // Google Messages card — ONE-CLICK connect via the loopback helper (:8020).
-  // The browser can't read Chrome cookies or `docker exec` the bridge, so the
-  // local helper (gmessages-connect/connect_server.py) does it; the only manual
-  // step is tapping the emoji it returns, on the phone. All output is built with
-  // el()/textContent/sanitizeLine — never innerHTML.
+  // Google Messages uses the existing bridge session first. A fresh session,
+  // if needed, goes only to the guarded loopback helper, never a Matrix room.
+  // All output uses el()/textContent/sanitizeLine, never innerHTML.
   const gm = el('div', 'bridge-card settings-bridge');
   gm.id = 'bridge-card-gmessages';
   const gmHead = el('div', 'bridge-head');
@@ -711,12 +743,12 @@ function buildConnections() {
   gm.appendChild(el('p', 'muted', GMSG.blurb));
 
   const gmActions = el('div', 'bridge-actions');
-  const gmConnect = el('button', 'primary', 'Sign in & connect');
+  const gmConnect = el('button', 'primary', 'Connect / reconnect');
   gmConnect.style.width = 'auto';
   gmActions.appendChild(gmConnect);
 
   const gmRefresh = el('button', '', 'Refresh status');
-  gmRefresh.addEventListener('click', () => sendCmd('gmessages', 'list-logins'));
+  gmRefresh.addEventListener('click', refreshGmessagesStatus);
   gmActions.appendChild(gmRefresh);
   gm.appendChild(gmActions);
 
@@ -731,6 +763,7 @@ function buildConnections() {
   gm.appendChild(gmFallback);
 
   gmConnect.addEventListener('click', () => runGmessagesConnect(gmConnect, gmOut, gmFallback));
+  refreshGmessagesStatus();
   holder.appendChild(gm);
 
   // Instagram card (mirrors the gmessages card, but with a session PASTE flow

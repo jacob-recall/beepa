@@ -60,3 +60,15 @@ A future complete-native-window claim needs a provider-owned recent-history endp
 ## Independent validation required
 
 Use disposable schemas and injected transports to test exact outgoing ID mapping, resolved remote echo, multiple parts, crossed owners/logins/receivers, provider reconnect, same-time ambiguity, pending backfill, late inserts/corrections, deleted evidence, and a portal rebound during the read. Verify no body, contact secret, or token enters tracking tables/results. Keep all native send code unchanged.
+
+## Google Messages pairing upgrade (2026-11-30)
+
+The Google Messages image is now pinned to v26.11, digest
+`1e1fc8032e240f2eadc5303a6da3349aac541d47d50f41d80c0bbd9ac0266306`.
+The [v0.2611.0 message event implementation](https://raw.githubusercontent.com/mautrix/gmessages/v0.2611.0/pkg/connector/handlegmessages.go)
+continues to use the native message ID, microsecond phone timestamp and the
+same timestamp as stream order. The [remote echo handler](https://raw.githubusercontent.com/mautrix/gmessages/v0.2611.0/pkg/connector/handlematrix.go)
+continues to resolve pending transactions, mark `is_outgoing`, and preserve
+`orig_mxid` when reidentifying Matrix events. Those [metadata fields](https://raw.githubusercontent.com/mautrix/gmessages/v0.2611.0/pkg/connector/dbmeta.go)
+retain their JSON names and types. The existing ambiguity, pending-send,
+backfill, exact-owner and generation gates remain unchanged.

@@ -1,20 +1,11 @@
 #!/usr/bin/env python3
+"""Reconnect Google Messages through its provisioning API, without browser automation.
+
+Reuse the saved bridge account first. If Google requires a fresh session, the
+user supplies a private-window /web/config request via the local UI or hidden
+CLI prompt. Requests are parsed as data and never executed or logged.
 """
-Connect Google Messages to the bridge — one command, no cookie pasting.
-
-Prereq: you're signed into your Google account in Chrome (open the sign-in link
-the Hub shows, or https://accounts.google.com/AccountChooser?continue=https://messages.google.com/web/config).
-
-What it does:
-  1. Reads + decrypts the Google session cookies from Chrome's store
-     (you approve one macOS Keychain prompt — "Chrome Safe Storage").
-  2. Submits them to the bridge's provisioning API (never as a chat message).
-  3. Shows the emoji to tap in the Google Messages app on your phone.
-  4. Waits for you to tap it, then confirms "Connected".
-
-Run from the repo root:  python3 gmessages-connect/connect.py
-"""
-import sqlite3, subprocess, hashlib, json, os, sys, shutil, string, re, time, tempfile
+import subprocess, json, os, sys, re
 from urllib.parse import quote
 
 CODE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -36,7 +27,7 @@ def valid_login_id(s):
     interpolated into a provisioning-API path, so a hostile/garbled bridge
     response can never inject path segments or query into the URL.
     """
-    return bool(re.fullmatch(r"[A-Za-z0-9_-]+", s or ""))
+    return isinstance(s, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", s))
 
 def shared_secret():
     with open(CONFIG) as f:
@@ -46,128 +37,168 @@ def shared_secret():
                 return m.group(1)
     die("provisioning shared_secret not found in gmessages/config.yaml")
 
-def api(path, secret, body=None, method="POST", timeout=15):
-    """Call the provisioning API inside the bridge container via docker compose exec."""
+class BridgeError(Exception):
+    """Only an allowlisted error code can escape the provisioning transport."""
+    def __init__(self, code="bridge_failed"):
+        self.code = code
+        super().__init__(code)
+
+
+ERROR_MESSAGES = {
+    "bridge_failed": "Google Messages pairing failed. Try a fresh private Google session.",
+    "transport_failed": "Could not reach the Google Messages bridge. Check that Beepa is running.",
+    "timeout": "Google Messages pairing timed out. Keep the phone app open and retry.",
+    "phone_inactive": "Open Google Messages on your phone, check Device pairing uses the same Google account, then retry.",
+    "phone_missing": "Open Google Messages on your phone and enable account pairing, then retry.",
+    "wrong_emoji": "The phone received a different emoji. Start again and tap the emoji shown here.",
+    "cancelled": "Pairing was cancelled on the phone. Start again when ready.",
+    "no_permission": "This Google account cannot pair with Google Messages for Web.",
+    "multiple_accounts": "Multiple saved Google Messages accounts were found. Choose the account in the bridge console before reconnecting.",
+}
+ERROR_CODES = {
+    "FI.MAU.GMESSAGES.PAIR_TIMEOUT": "timeout",
+    "FI.MAU.GMESSAGES.PAIR_INIT_TIMEOUT": "phone_inactive",
+    "FI.MAU.GMESSAGES.PAIR_PHONE_INACTIVE": "phone_inactive",
+    "FI.MAU.GMESSAGES.PAIR_PHONE_NOT_FOUND": "phone_missing",
+    "FI.MAU.GMESSAGES.PAIR_NO_DEVICES": "phone_missing",
+    "FI.MAU.GMESSAGES.PAIR_INCORRECT_EMOJI": "wrong_emoji",
+    "FI.MAU.GMESSAGES.PAIR_CANCELLED": "cancelled",
+    "FI.MAU.GMESSAGES.ACCOUNT_CANT_PAIR": "no_permission",
+}
+
+
+def api(path, secret, body=None, method="POST", timeout=15, login_id=None):
+    """Preserve HTTP failures; credentials travel on stdin, never shell/argv."""
     url = f"{BASE}{path}?user_id={quote(configured_identity(REPO), safe='')}"
-    wget = ("wget -qO- -T %d --header='Authorization: Bearer %s' "
-            "--header='Content-Type: application/json' " % (timeout, secret))
-    if body is None and method == "GET":
-        wget += f"'{url}'"
-        inp = None
-    else:
-        wget += f"--post-file=/dev/stdin '{url}'"
-        inp = (json.dumps(body) if body is not None else "{}").encode()
-    p = subprocess.run(
-        compose_prefix(REPO, CODE_ROOT) + ["exec", "-T", SERVICE, "sh", "-c", wget],
-        input=inp, capture_output=True, cwd=REPO, timeout=timeout + 20,
-    )
-    out = p.stdout.decode("utf-8", "replace").strip()
-    return out
-
-def decrypt_cookies():
-    ch = os.path.expanduser("~/Library/Application Support/Google/Chrome/Default")
-    src = os.path.join(ch, "Network", "Cookies")
-    if not os.path.exists(src):
-        src = os.path.join(ch, "Cookies")
-    if not os.path.exists(src):
-        die("Chrome cookie store not found — is Chrome installed / the Default profile used?")
+    if login_id is not None:
+        url += "&login_id=" + quote(login_id, safe="")
+    config = ["header = " + json.dumps("Authorization: Bearer " + secret),
+              'header = "Content-Type: application/json"']
+    if method != "GET":
+        config.append("data = " + json.dumps(json.dumps(body if body is not None else {})))
+    command = compose_prefix(REPO, CODE_ROOT) + [
+        "exec", "-T", SERVICE, "curl", "--silent", "--show-error",
+        "--max-time", str(timeout), "--request", method,
+        "--write-out", "\n%{http_code}", "--config", "-", url]
     try:
-        pw = subprocess.check_output(
-            ["security", "find-generic-password", "-w", "-s", "Chrome Safe Storage"]
-        ).strip()
-    except subprocess.CalledProcessError:
-        die("Keychain access denied — click Allow on the 'Chrome Safe Storage' prompt and re-run.")
-    key = hashlib.pbkdf2_hmac("sha1", pw, b"saltysalt", 1003, 16)
-
-    def dec(enc, host):
-        if enc[:3] != b"v10":
-            return enc.decode("utf-8", "replace")
-        p = subprocess.run(
-            ["openssl", "enc", "-aes-128-cbc", "-d", "-K", key.hex(),
-             "-iv", "20" * 16, "-nopad"],
-            input=enc[3:], capture_output=True)
-        pt = p.stdout
-        if pt:
-            pad = pt[-1]
-            if 1 <= pad <= 16:
-                pt = pt[:-pad]
-        for h in (host, host.lstrip(".")):
-            if pt[:32] == hashlib.sha256(h.encode()).digest():
-                return pt[32:].decode("utf-8", "replace")
-        if len(pt) > 32 and not all(chr(b) in string.printable for b in pt[:8]):
-            pt = pt[32:]
-        return pt.decode("utf-8", "replace")
-
-    targets = [(".google.com", n) for n in
-               ("SID", "HSID", "SSID", "APISID", "SAPISID", "__Secure-1PSIDTS")]
-    targets.append(("messages.google.com", "OSID"))
-    # F3: copy the store to a PRIVATE 0600 temp file (mkstemp), and wrap
-    # copy -> query -> delete in try/finally so a crash never orphans a
-    # readable copy of the (decrypted-adjacent) cookie DB in a world-listable
-    # /tmp with a predictable, guessable name.
-    fd, tmp = tempfile.mkstemp(prefix="gm_ck_", suffix=".db")
-    os.close(fd)  # mkstemp file is already mode 0600; copyfile preserves it
-    out = {}
+        result = subprocess.run(command, input=("\n".join(config) + "\n").encode(),
+                                capture_output=True, cwd=REPO, timeout=timeout + 20)
+    except subprocess.TimeoutExpired:
+        raise BridgeError("timeout") from None
+    except OSError:
+        raise BridgeError("transport_failed") from None
+    if result.returncode:
+        raise BridgeError("timeout" if result.returncode == 28 else "transport_failed")
+    raw, sep, status = result.stdout.decode("utf-8", "replace").rpartition("\n")
+    if not sep or not status.isdigit():
+        raise BridgeError()
     try:
-        shutil.copyfile(src, tmp)  # content only — keeps the 0600 of the dest
-        con = sqlite3.connect(tmp)
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        raise BridgeError() from None
+    if not isinstance(data, dict):
+        raise BridgeError()
+    if not 200 <= int(status) < 300 or data.get("errcode"):
+        code = data.get("errcode")
+        raise BridgeError(ERROR_CODES.get(code, "bridge_failed") if isinstance(code, str) else "bridge_failed")
+    return data
+
+
+REQUIRED_COOKIES = ("SID", "HSID", "SSID", "OSID", "APISID", "SAPISID")
+COOKIE_NAMES = REQUIRED_COOKIES + ("__Secure-1PSIDTS",)
+
+
+class SessionInputError(ValueError):
+    """Fixed instructions authored here, safe to show without request content."""
+
+
+def parse_session(value):
+    """Read a pasted JSON jar or copied cURL as data. Never execute it."""
+    import shlex
+    from urllib.parse import urlsplit
+    if not isinstance(value, str) or not value.strip() or len(value) > 60000:
+        raise SessionInputError("Paste the private session request copied from Google Messages.")
+    try:
+        jar = json.loads(value)
+    except ValueError:
+        jar = None
+    if isinstance(jar, list):
+        raise SessionInputError("You pasted the page response. In Developer Tools → Network, reload, right-click the config request and choose Copy → Copy as cURL. Paste the text beginning with curl here.")
+    if not isinstance(jar, dict):
         try:
-            for host, name in targets:
-                r = con.execute(
-                    "SELECT encrypted_value FROM cookies WHERE host_key=? AND name=?",
-                    (host, name)).fetchone()
-                if r and r[0]:
-                    v = dec(r[0], host)
-                    if v:
-                        out[name] = v
-        finally:
-            con.close()
-    finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-    missing = [n for n in ("SID", "HSID", "SSID", "APISID", "SAPISID", "OSID")
-               if not out.get(n)]
-    if missing:
-        die("missing cookies %s — sign into messages.google.com in Chrome first, then re-run."
-            % missing)
-    return out
+            args = shlex.split(value.replace("\\\n", ""))
+        except ValueError:
+            raise SessionInputError("Copy the request as cURL (bash), then paste it again.") from None
+        if not args or args[0] != "curl":
+            raise SessionInputError("Use a cookie JSON object or the request copied as cURL (bash).")
+        urls = [urlsplit(x) for x in args if x.startswith("https://")]
+        if not any(u.hostname == "messages.google.com" and u.path == "/web/config" for u in urls):
+            raise SessionInputError("Copy the messages.google.com/web/config request.")
+        headers = []
+        for i, arg in enumerate(args[:-1]):
+            if arg in ("-H", "--header") and args[i+1].lower().startswith("cookie:"):
+                headers.append(args[i+1].split(":", 1)[1])
+            elif arg in ("-b", "--cookie"):
+                headers.append(args[i+1])
+        jar = {}
+        for header in headers:
+            for part in header.split(";"):
+                name, sep, content = part.strip().partition("=")
+                if sep and name in COOKIE_NAMES:
+                    if name in jar and jar[name] != content:
+                        raise SessionInputError("Use a private session signed into only one Google account.")
+                    jar[name] = content
+    cookies = {k: jar[k] for k in COOKIE_NAMES if k in jar}
+    if any(not isinstance(v, str) or not v or len(v) > 10000 or
+           any(ord(c) < 33 or ord(c) > 126 for c in v) for v in cookies.values()):
+        raise SessionInputError("The Google session contains invalid cookie values.")
+    if any(not cookies.get(k) for k in REQUIRED_COOKIES):
+        raise SessionInputError("The copied request is missing Google session cookies. Sign in in a private window and copy /web/config again.")
+    return cookies
+
+
+def begin_login(secret):
+    """Reuse the server-owned account; never guess between multiple logins."""
+    logins = api("/logins", secret, method="GET").get("login_ids")
+    if not isinstance(logins, list) or any(not isinstance(x, str) or not x for x in logins):
+        raise BridgeError()
+    if len(logins) > 1:
+        raise BridgeError("multiple_accounts")
+    return api("/login/start/google", secret, body={},
+               login_id=logins[0] if logins else None, timeout=45)
+
 
 def main():
-    secret = shared_secret()
-    print("• Reading your Google session from Chrome (approve the Keychain prompt if it appears)…")
-    cookies = decrypt_cookies()
-    print("  got %d cookies." % len(cookies))
+    import getpass
+    try:
+        secret = shared_secret()
+        step = begin_login(secret)
+        lid = step.get("login_id")
+        if not valid_login_id(lid):
+            raise BridgeError()
+        if step.get("type") == "cookies":
+            print("Sign into one Google account in a private Firefox window at:")
+            print("https://accounts.google.com/AccountChooser?continue=https://messages.google.com/web/config")
+            print("Copy the /web/config request as cURL (bash) from Network tools.")
+            lines = [getpass.getpass("Paste the request here (hidden): ")]
+            while lines[-1].rstrip().endswith("\\"):
+                if sum(map(len, lines)) > 60000:
+                    raise ValueError("The pasted request is too large.")
+                lines.append(getpass.getpass("Continue request (hidden): "))
+            cookies = parse_session("\n".join(lines))
+            lines.clear()
+            step = api(f"/login/step/{lid}/{STEP_ID}/cookies", secret, body=cookies, timeout=45)
+        if step.get("type") == "display_and_wait":
+            print("Open Google Messages on your phone and tap:", step.get("display_and_wait", {}).get("data", ""))
+            step = api(f"/login/step/{lid}/fi.mau.gmessages.emoji/display_and_wait", secret, body={}, timeout=110)
+        if step.get("type") != "complete":
+            raise BridgeError()
+        print("Connected. Your chats will sync shortly.")
+    except BridgeError as exc:
+        die(ERROR_MESSAGES[exc.code])
+    except ValueError as exc:
+        die(str(exc))
 
-    print("• Starting login…")
-    start = api("/login/start/google", secret, body={})
-    m = re.search(r'"login_id":"([^"]+)"', start)
-    if not m:
-        die("could not start login: %s" % start[:300])
-    lid = m.group(1)
-
-    print("• Submitting session to the bridge…")
-    resp = api(f"/login/step/{lid}/{STEP_ID}/cookies", secret, body=cookies)
-    if '"display_and_wait"' not in resp:
-        die("cookie submit failed (session may be stale — re-sign-in to Google): %s" % resp[:300])
-    em = re.search(r'"data":"([^"]+)"', resp)
-    emoji = em.group(1) if em else "(shown on your phone)"
-
-    print("\n  ┌─────────────────────────────────────────────┐")
-    print("  │  On your phone: open Google Messages,         │")
-    print("  │  and TAP THIS EMOJI:   %-4s                   │" % emoji)
-    print("  └─────────────────────────────────────────────┘\n")
-    print("• Waiting for you to tap it (up to ~2 min)…")
-
-    resp = api(f"/login/step/{lid}/fi.mau.gmessages.emoji/display_and_wait",
-               secret, body={}, timeout=110)
-    if '"type":"complete"' in resp:
-        who = re.search(r'"user_login_id":"([^"]+)"', resp)
-        print("\n✅ Connected%s. Your chats will sync into the Google Messages space shortly."
-              % (" as " + who.group(1).split("/")[0] if who else ""))
-    else:
-        die("did not complete (did you tap the emoji in time?): %s" % resp[:300])
 
 if __name__ == "__main__":
     main()

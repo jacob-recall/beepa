@@ -1,54 +1,19 @@
 #!/usr/bin/env python3
-"""gmessages-connect/connect_server.py — the loopback one-click connect helper.
+"""Loopback Google Messages reconnection helper.
 
-Wraps gmessages-connect/connect.py so the teammate app (apps/user, served at
-http://127.0.0.1:8011) can drive the Google Messages login in one click: the
-browser cannot read Chrome's cookie store or `docker compose exec` the bridge,
-so this small local service does it on the browser's behalf. It mirrors the
-shape of master/enroll.py's `serve`: a single-threaded loopback HTTPServer,
-silent access log, and a CORS preflight locked to exactly one browser origin.
+Only guarded POSTs may use the provisioning API. Reconnect the existing
+server-owned account first; if necessary accept a private-session request
+as data via /session. No browser automation, cookie-store reads, shell execution
+of pasted input, logging of credentials, or sending through Matrix rooms.
 
-Security invariants (do not weaken)
------------------------------------
-  * Binds EXACTLY 127.0.0.1:8020 — loopback only, never 0.0.0.0 / "". Nothing
-    off this machine can reach it.
-  * F1 — the load-bearing control: EVERY do_POST is gated by `_authorized()`
-    BEFORE any side effect (before a single cookie is read or any bridge call
-    is made). The gate requires all three, fail-closed:
-      (a) Origin request header == http://127.0.0.1:8011 exactly (the primary
-          gate; a missing / "null" / different Origin is refused 403);
-      (b) Content-Type == application/json;
-      (c) a custom X-Beepa-Connect: 1 header is present.
-    (b)+(c) are not simple-request headers, so a cross-origin page is forced
-    into a CORS preflight, which fails because the server only ever echoes the
-    one allowed origin — so a hostile web page cannot even reach the POST body.
-    (a) is the real authorization: only the local app's origin passes.
-  * The health endpoint (GET /connect/health) has ZERO side effects: it never
-    reads cookies, never touches the Keychain, never calls the bridge, and
-    carries no CORS headers (F5). Pure liveness.
-  * No path decrypts cookies, reads the Keychain, or starts a login at import,
-    at process start, on a timer, or from health — ONLY an authorized POST to
-    /connect/gmessages/start does (F5/F7).
-  * Cookies, the provisioning shared_secret, and raw bridge response bodies are
-    NEVER returned to the client and NEVER written to the logs (F6). Bridge /
-    cookie failures are mapped to fixed, generic messages. The only values that
-    leave this process are the tap-emoji and the account localpart.
-  * The bridge-returned login_id is validated with connect.valid_login_id()
-    before it is interpolated into a provisioning-API path (F2), and is held
-    ONLY server-side in a module global — the /wait endpoint takes NO body
-    params, so the client can never supply or override it.
-
-Single in-flight login (single-user machine): a second /start simply overwrites
-the stored login_id; the previous in-progress login is abandoned.
-
-Run:  python3 connect_server.py --host 127.0.0.1 --port 8020
-(usually via run-connect.sh under launchd — com.jkali.gmessages-connect).
+Origin must be the local Beepa app, Content-Type application/json and
+X-Beepa-Connect: 1. Login process ID and step stay server-side. Responses
+contain only status, emoji, account localpart or fixed error text. Health has
+no side effects and no CORS. One request is processed at a time.
 """
 import argparse
 import json
-import re
 import sys
-import time
 
 import connect  # gmessages-connect/connect.py — same dir; imported side-effect-free
 
@@ -67,6 +32,7 @@ DEFAULT_PORT = 8020
 # Server-held state for the single in-flight login. The client never sees or
 # supplies this — /wait uses ONLY what /start stored here (F2).
 _login_id = None
+_login_step = None
 
 
 def _make_handler():
@@ -135,7 +101,9 @@ def _make_handler():
             # Preflight only for the allowed origin + the POST endpoints.
             if (self._origin() is not None
                     and self.path in ("/connect/gmessages/start",
-                                      "/connect/gmessages/wait")):
+                                      "/connect/gmessages/wait",
+                                      "/connect/gmessages/session",
+                                      "/connect/gmessages/status")):
                 self.send_response(204)
                 self._cors()
                 self.send_header("Access-Control-Max-Age", "600")
@@ -166,6 +134,43 @@ def _make_handler():
                 if not self._discard_body():
                     return
                 self._start()
+            elif self.path == "/connect/gmessages/status":
+                if not self._authorized() or not self._discard_body():
+                    return
+                try:
+                    data = connect.api("/whoami", connect.shared_secret(), method="GET")
+                    logins = data.get("logins")
+                    if not isinstance(logins, list):
+                        raise connect.BridgeError()
+                    states = {"CONNECTED", "CONNECTING", "BAD_CREDENTIALS", "LOGGED_OUT",
+                              "TRANSIENT_DISCONNECT", "UNKNOWN_ERROR", "UNCONFIGURED"}
+                    result = []
+                    for login in logins:
+                        account = login.get("id", "")
+                        state = login.get("state", {}).get("state_event")
+                        if not isinstance(account, str) or not account:
+                            raise connect.BridgeError()
+                        result.append({"name": account.split("/")[0],
+                                       "state": state if state in states else "UNKNOWN_ERROR"})
+                    self._json(200, {"logins": result}, cors=True)
+                except (Exception, SystemExit):
+                    self._json(502, {"error": "Could not read Google Messages connection status."}, cors=True)
+            elif self.path == "/connect/gmessages/session":
+                if not self._authorized():
+                    return
+                raw = self._bounded_body(65536)
+                if raw is None:
+                    return
+                try:
+                    data = json.loads(raw)
+                    cookies = connect.parse_session(data.get("session") if isinstance(data, dict) else None)
+                except connect.SessionInputError as exc:
+                    self._json(400, {"error": str(exc)}, cors=True)
+                    return
+                except (ValueError, TypeError):
+                    self._json(400, {"error": "Paste the /web/config request copied as cURL (bash) from a private Google session, or its cookie JSON."}, cors=True)
+                    return
+                self._session(cookies)
             elif self.path == "/connect/gmessages/wait":
                 if not self._authorized():   # F1: gate BEFORE any side effect
                     return
@@ -175,99 +180,79 @@ def _make_handler():
             else:
                 self._json(404, {"error": "not found"})
 
-        # ---- POST /connect/gmessages/start ---------------------------------
-        def _start(self):
-            global _login_id
-            # (1) provisioning secret (bridge auth). connect.die() raises
-            # SystemExit — catch it so a config problem never kills the server.
-            try:
-                secret = connect.shared_secret()
-            except SystemExit:
-                self._json(500, {"error": "Could not start Google Messages login."}, cors=True)
-                return
-            # (2) read + decrypt the Google session cookies from Chrome. Any
-            # failure here (no store, missing cookies, Keychain denied) maps to
-            # the one generic "sign into Google" message — never the raw cause.
-            try:
-                cookies = connect.decrypt_cookies()
-            except BaseException:  # SystemExit(die) or any unexpected error
-                self._json(400, {"error":
-                    "Google session not found — sign into Google in Chrome and try again."},
-                    cors=True)
-                return
-            # (3) start the bridge login and read back a login_id.
-            try:
-                start = connect.api("/login/start/google", secret, body={})
-            except BaseException:
-                self._json(502, {"error": "Could not start Google Messages login."}, cors=True)
-                return
-            m = re.search(r'"login_id":"([^"]+)"', start)
-            if not m:
-                self._json(502, {"error": "Could not start Google Messages login."}, cors=True)
-                return
-            lid = m.group(1)
-            if not connect.valid_login_id(lid):  # F2: validate before path interpolation
-                self._json(502, {"error": "Could not start Google Messages login."}, cors=True)
-                return
-            _login_id = lid  # F2: hold server-side ONLY (never sent to the client)
-            # (4) submit the cookies to the bridge; it replies with the emoji.
-            try:
-                resp = connect.api(
-                    "/login/step/%s/%s/cookies" % (lid, connect.STEP_ID),
-                    secret, body=cookies)
-            except BaseException:
-                self._json(502, {"error": "Could not start Google Messages login."}, cors=True)
-                return
-            if '"display_and_wait"' not in resp:
-                self._json(502, {"error": "Could not start Google Messages login."}, cors=True)
-                return
-            em = re.search(r'"data":"([^"]+)"', resp)
-            emoji = em.group(1) if em else "(shown on your phone)"
-            # Return ONLY the tap-emoji — never cookies, secret, or raw body (F6).
-            self._json(200, {"emoji": emoji}, cors=True)
+        def _failure(self, exc):
+            global _login_id, _login_step
+            _login_id = _login_step = None
+            code = exc.code if isinstance(exc, connect.BridgeError) else "bridge_failed"
+            self._json(502, {"status": "timeout" if code == "timeout" else "failed",
+                             "error": connect.ERROR_MESSAGES[code]}, cors=True)
 
-        # ---- POST /connect/gmessages/wait ----------------------------------
-        def _wait(self):
-            global _login_id
-            lid = _login_id
-            if not lid:  # F2: no client-supplied id — only the stored one
-                self._json(409, {"error": "no login in progress"}, cors=True)
-                return
+        def _accept(self, step):
+            global _login_id, _login_step
+            lid, kind = step.get("login_id"), step.get("type")
+            if not connect.valid_login_id(lid):
+                raise connect.BridgeError()
+            if kind == "complete":
+                who = step.get("complete", {}).get("user_login_id", "")
+                if not isinstance(who, str) or not who:
+                    raise connect.BridgeError()
+                _login_id = _login_step = None
+                self._json(200, {"status": "complete", "account": who.split("/")[0]}, cors=True)
+            elif kind == "cookies" and step.get("step_id") == connect.STEP_ID:
+                _login_id, _login_step = lid, kind
+                self._json(200, {"status": "session_required"}, cors=True)
+            elif kind == "display_and_wait" and step.get("step_id") == "fi.mau.gmessages.emoji":
+                emoji = step.get("display_and_wait", {}).get("data")
+                if not isinstance(emoji, str) or not emoji or len(emoji) > 32:
+                    raise connect.BridgeError()
+                _login_id, _login_step = lid, kind
+                self._json(200, {"status": "waiting", "emoji": emoji}, cors=True)
+            else:
+                raise connect.BridgeError()
+
+        def _start(self):
+            global _login_id, _login_step
+            previous = _login_id
+            _login_id = _login_step = None
             try:
                 secret = connect.shared_secret()
-            except SystemExit:
-                self._json(500, {"error": "Could not start Google Messages login."}, cors=True)
+                if previous:
+                    try:
+                        connect.api("/login/cancel/" + previous, secret, body={})
+                    except connect.BridgeError:
+                        pass
+                self._accept(connect.begin_login(secret))
+            except (Exception, SystemExit) as exc:
+                self._failure(exc)
+
+        def _session(self, cookies):
+            if not _login_id or _login_step != "cookies":
+                self._json(409, {"error": "Start connecting again before submitting a session."}, cors=True)
                 return
-            t0 = time.time()
             try:
-                resp = connect.api(
-                    "/login/step/%s/fi.mau.gmessages.emoji/display_and_wait" % lid,
-                    secret, body={}, timeout=110)
-            except BaseException:
-                _login_id = None  # terminal: give up on this login
-                self._json(200, {"status": "failed"}, cors=True)
+                self._accept(connect.api(
+                    "/login/step/%s/%s/cookies" % (_login_id, connect.STEP_ID),
+                    connect.shared_secret(), body=cookies, timeout=45))
+            except (Exception, SystemExit) as exc:
+                self._failure(exc)
+
+        def _wait(self):
+            if not _login_id or _login_step != "display_and_wait":
+                self._json(409, {"error": "No phone confirmation is in progress. Start connecting again."}, cors=True)
                 return
-            elapsed = time.time() - t0
-            if '"type":"complete"' in resp:
-                who = re.search(r'"user_login_id":"([^"]+)"', resp)
-                # The localpart before "/" is safe to surface (it's the account
-                # they just linked); the rest of the body is never echoed (F6).
-                account = who.group(1).split("/")[0] if who else ""
-                _login_id = None
-                self._json(200, {"status": "complete", "account": account}, cors=True)
-                return
-            _login_id = None  # any non-complete result is terminal — clear it
-            # Server-side wall-clock guard: an empty reply or a near-timeout wait
-            # is a timeout (emoji not tapped in time); anything else is a failure.
-            if not resp or elapsed >= 100:
-                self._json(200, {"status": "timeout"}, cors=True)
-            else:
-                self._json(200, {"status": "failed"}, cors=True)
+            try:
+                self._accept(connect.api(
+                    "/login/step/%s/fi.mau.gmessages.emoji/display_and_wait" % _login_id,
+                    connect.shared_secret(), body={}, timeout=110))
+            except (Exception, SystemExit) as exc:
+                self._failure(exc)
 
     return Handler
 
 
 def serve(host, port):
+    if host != "127.0.0.1":
+        raise ValueError("Google Messages helper must bind to 127.0.0.1")
     from http.server import HTTPServer  # single-threaded: serial, no state race
     httpd = HTTPServer((host, port), _make_handler())
     sys.stderr.write("[connect] serving on http://%s:%d (loopback)\n" % (host, port))
@@ -281,7 +266,7 @@ def serve(host, port):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="one-click Google Messages connect helper")
+    ap = argparse.ArgumentParser(description="local Google Messages connect helper")
     ap.add_argument("--host", default=DEFAULT_HOST)
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     args = ap.parse_args(argv)

@@ -108,7 +108,7 @@ services:
   mautrix-gmessages:
     # Google Messages (SMS/RCS) bridge. Enables double puppeting via the
     # @jkali namespace in gmessages/registration.yaml (exclusive: false).
-    image: dock.mau.dev/mautrix/gmessages:v26.08@sha256:cecc0b77bd4d64e6e04b7b5961749e3890daad7885b37e6cde5bb24a07735f3e
+    image: dock.mau.dev/mautrix/gmessages:v26.11@sha256:1e1fc8032e240f2eadc5303a6da3349aac541d47d50f41d80c0bbd9ac0266306
     restart: unless-stopped
     environment:
       UID: "${HOST_UID:-501}"

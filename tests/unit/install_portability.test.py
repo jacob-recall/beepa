@@ -95,7 +95,8 @@ class IdentityTests(unittest.TestCase):
                     helper = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(helper)
                     helper.REPO = str(self.root)
-                    with patch.object(helper.subprocess, 'run', return_value=SimpleNamespace(stdout=b'{}')) as run:
+                    reply = b'{}\n200' if directory == 'gmessages-connect' else b'{}'
+                    with patch.object(helper.subprocess, 'run', return_value=SimpleNamespace(stdout=reply, returncode=0)) as run:
                         if directory == 'session-connect':
                             helper.api(helper.NETWORKS['twitter'], '/login/start/cookies', 'synthetic')
                         else:

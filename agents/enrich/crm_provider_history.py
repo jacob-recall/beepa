@@ -21,7 +21,7 @@ _LIMIT = 2000
 # native identity/order mapping before adding its immutable digest here.
 _IMAGE_DIGESTS = {
     'whatsapp': '86237c4d0d33a1e08910b1f820e6c561f9b8e21dc26943caf266e01021087002',
-    'gmessages': 'cecc0b77bd4d64e6e04b7b5961749e3890daad7885b37e6cde5bb24a07735f3e',
+    'gmessages': '1e1fc8032e240f2eadc5303a6da3349aac541d47d50f41d80c0bbd9ac0266306',
     'instagram': '4b2704de94809351884da2640b1b1421920980a60269aa871fa870a8d50e7eb0',
     'linkedin': 'c10f4e6ed9484ff8053a4e84788d2cc5f9f9c519c91e087afa5179be0ad34d03',
     'twitter': '3d744f87953e1441eac229e4440debd46831e0b8a34a0cc13f2a57b11e237b44',

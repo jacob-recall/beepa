@@ -96,9 +96,10 @@ export function createCRMMembers({ store, api, managerMxid, accountFor, contacts
     if (checkBinding && binding && (!equal(binding.contact, plan.binding.contact) || binding.contact_version !== plan.binding.contact_version
       || binding.generation !== plan.binding.generation || binding.availability !== 'shared')) fail('Contact binding changed');
   }
-  function planContact({ listId, contact, personId = null }, renewing = null) {
+  function planContact({ listId, contact, personId = null, evidenceOnly = false }, renewing = null) {
     const state = snapshot(), list = state.lists[listId], account = accountFor(contact.owner_mxid);
     if (!list || list.archived) fail('Choose an active list');
+    if (evidenceOnly && list.purpose !== 'monitoring') fail('Choose a monitoring list for conversation evidence');
     if (!account || !contact.contact_version) fail('This account needs the CRM sync update before contacts can be added');
     const identity = { source: contact.source, network_id: contact.network_id };
     if (!currentContact({ owner_mxid: contact.owner_mxid, contact: identity,
@@ -131,7 +132,9 @@ export function createCRMMembers({ store, api, managerMxid, accountFor, contacts
     } else if (old && !old.removed && old.binding_id === binding.binding_id) fail('This person is already on the list through this account');
     const member = operation('member.set', old?.membership_id || uuid(), old?.revision || 0,
       { list_id: listId, person_id: personId, binding_id: binding.binding_id });
-    member.payload.direct_request = { schema: 1, command_id: member.op_id,
+    if (evidenceOnly && old && !old.removed) fail('Review the existing membership before replacing it');
+    if (evidenceOnly) member.payload.evidence_only = true;
+    if (!evidenceOnly) member.payload.direct_request = { schema: 1, command_id: member.op_id,
       owner_mxid: binding.owner_mxid, generation: binding.generation, journal_epoch: account.journal_epoch,
       binding_id: binding.binding_id, contact: binding.contact, contact_version: binding.contact_version,
       membership_operation_id: member.op_id, proposal_room_id: account.proposal_room_id };
@@ -170,6 +173,12 @@ export function createCRMMembers({ store, api, managerMxid, accountFor, contacts
       await append(op);
     }
     assertMembership(plan, true);
+    if (plan.member.payload.evidence_only) {
+      if (snapshot().lists[plan.member.payload.list_id]?.purpose !== 'monitoring') fail('Evidence list changed');
+      await append(plan.member);
+      assertMembership(plan, false);
+      return {state:'linked'};
+    }
     const prepared = await request(plan, 'prepare');
     if (prepared.phase === 'cancel' || !['prepared', 'approval_required', 'applied', 'partial'].includes(prepared.state)) fail('Direct setup refused: ' + (prepared.reason || prepared.state));
     await store.refresh(); check(); assertMembership(plan, true);
@@ -199,6 +208,7 @@ export function createCRMMembers({ store, api, managerMxid, accountFor, contacts
     return { binding, account, member: { op_id: member.operation_id } };
   }
   async function cancelMember(member) {
+    if (member.evidence_only) return;
     const result = await request(memberPlan(member), 'cancel');
     if (result.safe_to_change_membership !== true) fail('Earlier Direct setup has not finished reconciling');
   }

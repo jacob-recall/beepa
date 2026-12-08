@@ -70,6 +70,8 @@ export const TOOLS=[
   tool('updates','Get waiting, source unread, master unseen and recent-message status. Optional exact room_id, owner/source and UTC since narrow the scope. For a message reminder, use the selected room_id to get its exact latest event and obligations.',{list_id:str,room_id:str,owner:str,source:str,since:{type:'integer'}}),
   tool('contact_updates','List shared members with no linked conversation and explicit contact-by tasks. Uncontacted means no shared conversation linked, never proof of no native history. Dates are unset unless explicitly requested.',{list_id:str,owner:str,source:str,since:{type:'integer'}}),
   tool('prepare_contact_obligation','Review an explicit contact-by date, snooze or resolution for an exact shared list binding. This does not start a conversation or send a message.',{list_id:str,binding_id:str,due_at:deadline,snooze_until:deadline,resolved:{type:'boolean'}},['list_id','binding_id']),
+  tool('prepare_candidate_stage','Only on explicit request, prepare a change to a Beepa pipeline stage. Cite a recent message from the selected contact and room. The operator reviews the change.',{list_id:str,binding_id:str,stage:str,room_id:str,event_id:str},['list_id','binding_id','stage','room_id','event_id']),
+  tool('prepare_candidate_link','Review adding an exact shared contact to a monitoring list for conversation research. Reads existing shared conversations linked to that account and channel. Grants no sending permissions.',{list_id:str,owner:str,source:str,network_id:str},['list_id','owner','source','network_id']),
   tool('person_context','Shared contact profiles and exact latest messages for a canonical person ID, optionally under one exact owner account. Never matches names to infer identity.',{person_id:str,owner:str},['person_id']),
   tool('prepare_seen','Review marking current list conversation updates as seen by the master. Never changes source-user unread or native read receipts.',{list_id:str,room_id:str},['list_id','room_id']),
   tool('prepare_obligation','Review a deadline, snooze or resolution for one exact message from updates. Stores the setting in its canonical list. Null deadline disables this message reminder.',{list_id:str,room_id:str,event_id:str,due_at:deadline,snooze_until:deadline,resolved:{type:'boolean'}},['list_id','room_id','event_id']),
@@ -743,9 +745,9 @@ export class ControlCore {
     const row=this.db.prepare('SELECT * FROM drafts WHERE id=?').get(id);if(!row)throw new Error('Draft not found');
     if(row.state!=='pending')return {state:row.state,...(row.result?JSON.parse(row.result):{})};
     const d=JSON.parse(row.payload);if(this.clock()-d.created>600000){this.db.prepare("UPDATE drafts SET state='expired' WHERE id=?").run(id);throw new Error('Review expired. Prepare it again.');}
-    await this.domain.refresh();await this.domain.hydrateAccounts();
+    await this.domain.refresh();
     if(['send','batch','contact'].includes(d.kind)&&this.domain.settings?.().sending_mode==='read_only')throw new Error('Control is in read-only mode');
-    if(['batch','contact','list'].includes(d.kind)){
+    if(['batch','contact','candidate_link','list'].includes(d.kind)){
       try{await this.domain.validateReviewScope?.(d);}
       catch(error){
         if(d.kind==='list'){
@@ -762,7 +764,7 @@ export class ControlCore {
       if(d.kind==='send')result=await this.domain.executeSend(d);
       else if(d.kind==='cancel')result=await this.cancel(d.target_id);
       else if(d.kind==='batch')result={results:await this.domain.batches.submit(d.manifest)};
-      else if(d.kind==='contact')result=await this.domain.members.execute(d.plan);
+      else if(d.kind==='contact'||d.kind==='candidate_link')result=await this.domain.members.execute(d.plan);
       else result=d.operations?await this.domain.applyNotificationPlan(d):await this.domain.apply(d.operation);
       this.db.prepare("UPDATE drafts SET state='submitted',result=? WHERE id=?").run(JSON.stringify(result),id);return {state:'submitted',...result};
     }catch(e){this.db.prepare("UPDATE drafts SET state='unknown' WHERE id=?").run(id);throw new Error('Submission not confirmed. Check this draft’s status; do not resend.');}
@@ -854,6 +856,16 @@ export class ControlCore {
     if(name==='history')return d.history(args.room_id,15,args.cursor||null);
     if(name==='updates')return (await d.updates(args.list_id||null,args)).map(({latest_messages,...r})=>({...r,recent_messages:latest_messages.slice(-5)}));
     if(name==='contact_updates')return d.contactUpdates(args.list_id||null,args);
+    if(name==='prepare_candidate_stage'){
+      const {entry,event}=await d.stageEvidence(args);
+      const {list_id,binding_id,stage,room_id,event_id}=args;
+      const entity=entry.member.operation_id;
+      const operation=d.operation('candidate.stage',entity,d.state().candidate_stages?.[entity]?.revision||0,
+        {list_id,binding_id,stage,room_id,event_id,binding_revision:entry.binding.revision,event_version:event.version});
+      await d.validateOperation(operation);
+      return this.draft({kind:'list',id:randomUUID(),created:this.clock(),owner:entry.binding.owner_mxid,room_id,operation,
+        description:'Change stage in '+d.list(list_id).name+'\n'+this.route(d.room(room_id))+'\n'+(d.candidateStage(entry)?.stage||'Unassigned')+' → '+stage+'\nCited '+event.direction+' message · '+new Date(event.timestamp).toISOString()+'\n“'+alertLine(event.text,240)+'”'});
+    }
     if(name==='prepare_contact_obligation'){
       const operation=await d.prepareContactObligation(args);await d.validateOperation(operation);
       const entry=d.contactMember(args.list_id,args.binding_id);
@@ -911,8 +923,12 @@ export class ControlCore {
       for(const item of manifest.items){const r=[...d.rooms.values()].find(r=>r.owner===item.owner_mxid&&r.native===item.route.room_id);if(r)contexts.push({room:r.id,version:(await d.history(r.id,1)).version});}
       return this.draft({kind:'batch',id:randomUUID(),created:this.clock(),manifest,contexts});
     }
-    if(name==='prepare_contact_addition'){
+    if(name==='prepare_contact_addition'||name==='prepare_candidate_link'){
       const contact=d.contacts.find(c=>c.owner_mxid===args.owner&&c.source===args.source&&c.network_id===args.network_id);if(!contact)throw new Error('Shared contact not found');
+      if(name==='prepare_candidate_link'){
+        const plan=await d.members.planAddition({listId:args.list_id,contact,evidenceOnly:true});
+        return this.draft({kind:'candidate_link',id:randomUUID(),created:this.clock(),owner:args.owner,plan,description:'Link conversation evidence in '+d.list(args.list_id).name+'\n'+this.route({owner:args.owner,source:args.source,title:contact.display_name||contact.network_id})+'\nIncludes current and future shared conversations linked to this contact on this account and channel.'});
+      }
       const list=d.list(args.list_id);if(list.purpose==='monitoring')throw new Error('For a monitoring list, add an existing shared conversation with watch.');
       const plan=await d.members.planAddition({listId:args.list_id,contact});
       return this.draft({kind:'contact',id:randomUUID(),created:this.clock(),plan,description:`Add ${contact.display_name||contact.network_id} from ${this.accountName(args.owner)} to ${list.name}. This enables Direct on existing conversations, including Private ones. New conversations still require source-user approval.`});
@@ -1070,11 +1086,11 @@ export class ControlCore {
             if(args.owner&&args.owner!==selected.binding.owner_mxid||args.binding_id&&args.binding_id!==selected.binding.binding_id||args.person_id&&args.person_id!==selected.binding.person_id
               ||args.list_id&&this.domain.contactMember(args.list_id,selected.binding.binding_id)?.binding.owner_mxid!==selected.binding.owner_mxid
               ||args.room_id&&!selected.rooms.some(r=>r.id===args.room_id))throw Error('Keep the exact account and contact from the quoted reminder.');
-            if(name==='prepare_contact_addition')throw Error('This contact is already listed. Start a separate request to change memberships.');
+            if(['prepare_contact_addition','prepare_candidate_link'].includes(name))throw Error('This contact is already listed. Start a separate request to change memberships.');
             if(name==='prepare_batch'&&args.items?.some(i=>i.personId!==selected.binding.person_id||i.route&&(i.route.source!==selected.contact.source||i.route.network_id!==selected.contact.network_id)))throw Error('Batch recipients must match the quoted contact and account.');
           }
           if(['prepare_send','prepare_batch'].includes(call.function.name)&&JSON.stringify(args).includes(MASK))throw new Error('Complete sensitive message text in the master composer. Masked credentials cannot be used in a model draft.');
-          if(ref?.room&&['history','search_history','prepare_send','prepare_notifications'].includes(call.function.name)&&args.room_id!==ref.room)throw new Error('The quoted message belongs to another conversation. Keep its exact account and conversation, or ask the operator to start a new unquoted request.');
+          if(ref?.room&&['history','search_history','prepare_send','prepare_notifications','prepare_candidate_stage'].includes(call.function.name)&&args.room_id!==ref.room)throw new Error('The quoted message belongs to another conversation. Keep its exact account and conversation, or ask the operator to start a new unquoted request.');
           const preparationArgs=call.function.name==='prepare_notifications'
             ?{...args,channels:[...(args.channels||['browser','telegram'])].sort()}:args;
           const preparationKey=call.function.name.startsWith('prepare_')?hash({name:call.function.name,args:preparationArgs}):null;

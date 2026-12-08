@@ -283,6 +283,21 @@ export function applyCRMOperation(state, operation) {
         validateReminderEpisode(p, old.watches?.[p.room_id]);
         next = setEntity(state, 'lists', entityId, { ...old, watches: { ...old.watches, [p.room_id]: copy(p) }, revision: base + 1 }); break;
       }
+      case 'candidate.stage': {
+        keys(p, ['list_id','binding_id','binding_revision','stage','room_id','event_id','event_version']);
+        const binding = state.bindings[p.binding_id];
+        requireValue(id(p.list_id) && id(p.binding_id) && binding?.availability === 'shared'
+          && binding.revision === p.binding_revision, 'binding-unavailable');
+        const member = state.memberships[membershipKey(p.list_id, binding.person_id)];
+        requireValue(state.lists[p.list_id] && !state.lists[p.list_id].archived && member && !member.removed
+          && member.binding_id === p.binding_id && member.operation_id === entityId, 'membership-conflict');
+        requireValue(text(p.stage, 80) && !/[\r\n]/.test(p.stage) && boundedIdentity(p.room_id, ROOM)
+          && boundedIdentity(p.event_id, /^\$[^\s]{1,255}$/) && typeof p.event_version === 'string'
+          && /^[a-f0-9]{64}$/.test(p.event_version));
+        requireValue((state.candidate_stages?.[entityId]?.revision || 0) === base, 'revision-conflict');
+        next = setEntity(state, 'candidate_stages', entityId, {...copy(p), revision:base+1});
+        break;
+      }
       case 'list.contact_obligation': {
         keys(p, ['binding_id', 'owner_mxid', 'generation', 'membership_operation', 'created_at', 'episode_at', 'due_at', 'snooze_until', 'resolved']);
         const old = current(state, 'lists', entityId, base), binding = state.bindings[p.binding_id];
@@ -335,13 +350,15 @@ export function applyCRMOperation(state, operation) {
       }
       case 'member.set':
       case 'member.remove': {
-        keys(p, ['list_id', 'person_id'], type === 'member.set' ? ['binding_id', 'direct_request'] : []);
+        keys(p, ['list_id', 'person_id'], type === 'member.set' ? ['binding_id', 'direct_request', 'evidence_only'] : []);
         requireValue(id(p.list_id) && id(p.person_id) && own(state.persons, p.person_id));
         requireValue(state.lists[p.list_id] && !state.lists[p.list_id].archived, 'list-archived');
         const key = membershipKey(p.list_id, p.person_id), old = state.memberships[key];
         requireValue(old ? old.membership_id === entityId && old.revision === base : base === 0, 'revision-conflict');
         requireValue(!Object.values(state.memberships).some(m => m.membership_id === entityId && membershipKey(m.list_id, m.person_id) !== key), 'membership-id-collision');
         if (type === 'member.set') {
+          if (own(p,'evidence_only')) requireValue(p.evidence_only === true && state.lists[p.list_id].purpose === 'monitoring'
+            && !own(p,'direct_request') && (!old || old.removed), 'invalid-evidence-membership');
           const binding = id(p.binding_id) && state.bindings[p.binding_id];
           requireValue(binding && binding.person_id === p.person_id && binding.availability === 'shared', 'binding-unavailable');
           if (own(p, 'direct_request')) {
@@ -357,6 +374,7 @@ export function applyCRMOperation(state, operation) {
         } else requireValue(old && !old.removed, 'not-found');
         const member = { ...old, ...copy(p), membership_id: entityId, revision: base + 1, removed: type === 'member.remove', operation_id: operation.op_id };
         if (type === 'member.set' && !own(p, 'direct_request')) delete member.direct_request;
+        if (type === 'member.set' && !own(p, 'evidence_only')) delete member.evidence_only;
         next = setEntity(state, 'memberships', key, member); break;
       }
       case 'batch.review':

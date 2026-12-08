@@ -2,6 +2,7 @@
 Run only via tests/integration/run.sh --notifications; never reads live tokens.
 """
 from http.server import ThreadingHTTPServer
+import hashlib
 import json
 from pathlib import Path
 import threading
@@ -91,16 +92,25 @@ try:
    assert http_json(base+'/admin/control','POST','invalid',{'action':'status'})[0]==401
   with tempfile.TemporaryDirectory(prefix='beepa-contact-callback-') as callback_dir:
    callback_port=Path(callback_dir)/'port'
+   def control_url():
+    port=int(callback_port.read_text());assert 1024<port<65536 and port not in (8008,8011,8018,8019,8023)
+    return 'http://127.0.0.1:'+str(port)+'/control'
    def callback(data):
     if not callback_port.exists():return no_callback(data)
-    port=int(callback_port.read_text());assert 1024<port<65536 and port not in (8008,8011,8018,8019,8023)
-    code,result=http_json('http://127.0.0.1:'+str(port)+'/control','POST',token,data)
+    code,result=http_json(control_url(),'POST',token,data)
     assert code==200,(code,result)
     return result
-   with patch.object(enroll._notifications_service,'canonical',callback):
+   reader='fixture-research-reader'
+   (Path(SANDBOX['master_dir'])/'recruiting-reader.local.json').write_text(json.dumps({
+    'list_id':'research-list','token_sha256':hashlib.sha256(reader.encode()).hexdigest()}))
+   http_request=enroll._request
+   def sandbox_request(method,url,**kwargs):
+    if url=='http://127.0.0.1:8023/control':url=control_url()
+    return http_request(method,url,**kwargs)
+   with patch.object(enroll._notifications_service,'canonical',callback),patch.object(enroll,'_request',sandbox_request):
     for who in (alice,TOK['MASTER_BOB_TOKEN']):assert http_json(base+'/admin/notifications','POST',who,{'action':'control_dispatcher'})[0]==403
     subprocess.run(['node',str(Path(__file__).with_name('telegram_control_client.js'))],input=json.dumps({
-     'base':MASTER_HS,'enrollBase':base,'token':token,'manager':manager,'owner':owner,'ownerToken':alice,'space':space,'room':room,'proposals':proposals,'callbackPort':str(callback_port)}),text=True,check=True)
+     'base':MASTER_HS,'enrollBase':base,'token':token,'manager':manager,'owner':owner,'ownerToken':alice,'space':space,'room':room,'proposals':proposals,'callbackPort':str(callback_port),'reader':reader}),text=True,check=True)
   after_control=len(sent);assert after_control>3
   # Following the handoff, canonical rules own the projection. The synthetic
   # controller has shut down; return the now-empty authorized monitoring scope.

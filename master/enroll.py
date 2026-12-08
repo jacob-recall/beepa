@@ -950,8 +950,27 @@ _notifications_service = None
 _notifications_init_lock = RLock()
 
 
+def _recruiting_scope(bearer):
+    """Only the hash of the integration credential lives on this server."""
+    if not bearer:
+        raise HttpError(401, 'Recruiting reader authentication required')
+    try:
+        with open(os.path.join(DATA_DIR, 'recruiting-reader.local.json')) as stream:
+            config = json.load(stream)
+        digest = hashlib.sha256(bearer.encode()).hexdigest()
+        if (isinstance(config, dict) and isinstance(config.get('token_sha256'), str)
+                and re.fullmatch('[0-9a-f]{64}', config['token_sha256'])
+                and hmac.compare_digest(digest, config['token_sha256'])
+                and isinstance(config.get('list_id'), str)
+                and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', config['list_id'])):
+            return config['list_id']
+    except (OSError, ValueError):
+        pass
+    raise HttpError(403, 'Recruiting reader unavailable')
+
+
 def _control_request(data):
-    """Private worker proxy. Callers authenticate the manager before this call."""
+    """Private worker proxy. Each caller authorizes its own allowed actions."""
     status, raw = _request('POST', 'http://127.0.0.1:8023/control',
                            headers={'Authorization': 'Bearer ' + _tokens()['MASTER_MANAGER_TOKEN'],
                                     'Content-Type': 'application/json'},
@@ -1024,6 +1043,8 @@ def _make_handler():
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
+            if self.path == '/admin/recruiting/read':
+                self.send_header('Cache-Control', 'no-store')
             if cors:
                 self._cors()
             self.end_headers()
@@ -1078,12 +1099,39 @@ def _make_handler():
                 self._json(404, {"error": "not found"})
 
         def do_POST(self):
-            if self.path in ('/admin/control', '/admin/notifications', '/admin/notifications/receipt'):
+            if self.path in ('/admin/recruiting/read', '/admin/control', '/admin/notifications', '/admin/notifications/receipt'):
                 return self._post()
             with _admin_mutation_lock:
                 return self._post()
 
         def _post(self):
+            if self.path == '/admin/recruiting/read':
+                try:
+                    token = self._bearer()
+                    scope = _recruiting_scope(token)
+                    data = self._read_json_body()
+                    if ('binding_id' in data and set(data) <= {'binding_id', 'query', 'room_id', 'cursor'}
+                            and all(isinstance(v, str) and 0 < len(v) < 2048 for v in data.values())
+                            and ('cursor' not in data or ('room_id' in data and 'query' not in data))):
+                        query = dict(data, action='candidate_activity')
+                    elif (data.get('view') == 'central_messenger_usage' and set(data) <= {'view', 'after'}
+                            and isinstance(data.get('after', ''), str) and len(data.get('after', '')) <= 64):
+                        query = {'action': 'central_messenger_usage', 'after': data.get('after', '')}
+                    elif set(data) <= {'after'} and isinstance(data.get('after', ''), str):
+                        query = {'action': 'candidate_roster', 'after': data.get('after', '')}
+                    else:
+                        raise ValueError('Invalid recruiting read')
+                    result = _control_request(dict(query, list_id=scope, hosted_reader=True))
+                    if _recruiting_scope(token) != scope:
+                        raise HttpError(403, 'Recruiting reader scope changed')
+                    self._json(200, result)
+                except HttpError as error:
+                    self._json(error.status, {'error': str(error)})
+                except (ValueError, TypeError):
+                    self._json(400, {'error': 'Recruiting read unavailable'})
+                except Exception:
+                    self._json(503, {'error': 'Recruiting service unavailable'})
+                return
             if self.path == '/admin/control':
                 try:
                     _require_manager(self._bearer())

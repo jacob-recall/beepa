@@ -1,5 +1,7 @@
 """HTTP boundary tests: no live services or credentials."""
+import hashlib
 import http.client
+import tempfile
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -42,4 +44,32 @@ class ApiTests(unittest.TestCase):
   self.service.handle.assert_not_called();self.service.receipt.assert_called_once()
   self.service.receipt.side_effect=ValueError('private reason')
   self.assertEqual(self.request('{}',path='/admin/notifications/receipt'),(403,{'error':'Invalid notification receipt'}))
+ def test_recruiting_reader_only_uses_the_configured_list(self):
+  path='/admin/recruiting/read'
+  with tempfile.TemporaryDirectory() as directory, patch.object(enroll,'DATA_DIR',directory), patch.object(enroll,'_control_request') as worker:
+   config=Path(directory)/'recruiting-reader.local.json'
+   credential='fixture-reader'
+   digest=hashlib.sha256(credential.encode()).hexdigest()
+   self.assertEqual(self.request('bad',None,path)[0],401)
+   self.assertEqual(self.request('{}',credential,path)[0],403)
+   config.write_text(json.dumps({'token_sha256':digest,'list_id':'selected'}))
+   self.assertEqual(self.request('bad','manager',path)[0],403)
+   for body in [{'list_id':'other'},{'action':'send'},{'hosted_reader':False},{'after':2},
+                {'binding_id':'b','cursor':'unbound'},{'binding_id':'b','room_id':'r','cursor':'c','query':'topic'}]:
+    self.assertEqual(self.request(json.dumps(body),credential,path)[0],400)
+   worker.assert_not_called()
+   worker.return_value={'schema':1}
+   for fields,expected in [({},dict(action='candidate_roster',after='')),({'after':'b'},dict(action='candidate_roster',after='b')),
+                           ({'view':'central_messenger_usage','after':'a'},dict(action='central_messenger_usage',after='a')),
+                           ({'binding_id':'b','query':'prototype'},dict(action='candidate_activity',binding_id='b',query='prototype')),
+                           ({'binding_id':'b','room_id':'r','cursor':'c'},dict(action='candidate_activity',binding_id='b',room_id='r',cursor='c'))]:
+    self.assertEqual(self.request(json.dumps(fields),credential,path),(200,{'schema':1}))
+    worker.assert_called_with(dict(expected,list_id='selected',hosted_reader=True))
+   def rotate(query):
+    config.write_text(json.dumps({'token_sha256':digest,'list_id':'replacement'}))
+    return {'private':'hidden'}
+   worker.side_effect=rotate
+   code,body=self.request('{}',credential,path)
+   self.assertEqual(code,403)
+   self.assertNotIn('private',body)
 if __name__=='__main__':unittest.main()

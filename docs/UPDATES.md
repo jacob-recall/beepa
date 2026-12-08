@@ -18,6 +18,14 @@ For a master with the standalone Telegram worker, follow the explicit worker
 quiescence and runtime-path steps in the October 18 guide before `--apply`;
 the general updater's Compose/launch-agent stop does not cover that worker.
 
+Release 0.3.10 adds the master's private conversation reader and Central
+Messenger attribution. Load the release in the master enrollment service and
+its existing control worker. The reader setup and accounting examples are in
+[the private connector guide](CANDIDATE-CONVERSATION-READER.md). Source
+accounts already on 0.3.9 have the queue fix and can keep that version.
+Sources updating from 0.3.8 can apply 0.3.10 directly. On a combined Mac the
+master and source keep their existing identities, stores and link.
+
 Release 0.3.9 changes the source uplink's queue scheduler. Apply the committed
 release on each source account with the updater below. The updated master
 console and Telegram `/ping` show live updates, history, deferred relations and

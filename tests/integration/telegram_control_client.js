@@ -233,6 +233,12 @@ try{
  await waitUntil(async()=>(await editContact({action:'status'})).body.domain_ready);
  assert.equal((await editContact({action:'ping'},c.ownerToken)).status,403);
  const apiPing=await editContact({action:'ping',account:c.owner});assert.equal(apiPing.status,200);assert.equal(apiPing.body.accounts[0].owner,c.owner);
+ const activity={action:'candidate_activity',list_id:'contact-list',binding_id:'contact-binding'};
+ assert.equal((await editContact(activity,c.ownerToken)).status,403);
+ const snapshot=await editContact(activity);
+ assert.equal(snapshot.status,200);assert.equal(snapshot.body.person_id,'contact-person');
+ assert.equal(snapshot.body.follow_up_due_at,contactDate);assert.deepEqual(snapshot.body.conversations,[]);
+ assert.equal((await editContact({...activity,binding_id:'absent'})).status,400);
  fs.writeFileSync(c.callbackPort,String(contactAddress.port),{mode:0o600});
  const edit={action:'contact_obligation',list_id:'contact-list',binding_id:'contact-binding',revision:domain.list('contact-list').revision,changes:{due_at:Date.now()-1}};
  assert.equal((await editContact(edit,c.ownerToken)).status,403);
@@ -302,6 +308,76 @@ try{
  assert.equal((await editContact({action:'confirm',id:toggle.id})).status,200);assert.deepEqual(domain.settings(),{...oldSettings,notifications_enabled:false});
  assert.equal((await editContact({action:'tool',name:'prepare_global_notifications',arguments:{enabled:true,allow_model_context:true}})).status,400);
  const readSettings=(await editContact({action:'tool',name:'settings'})).body;assert.equal(readSettings.settings.notifications_enabled,false);
+
+ // Drive the enrolled reader through the HTTP facade, worker and two real test homeservers.
+ const readEvidence=async(fields,who=c.reader)=>{
+   const response=await fetch(c.enrollBase+'/admin/recruiting/read',{method:'POST',
+     headers:{'Content-Type':'application/json',Authorization:'Bearer '+who},body:JSON.stringify(fields)});
+   assert.equal(response.headers.get('cache-control'),'no-store');
+   return {status:response.status,body:await response.json()};
+ };
+ await domain.apply(domain.operation('list.create','research-list',0,{name:'Research fixture',purpose:'monitoring'}));
+ assert.deepEqual((await readEvidence({})).body.candidates,[]);
+ await request(c.base,'PUT',path+'/state/com.jkali.profile/',{id:contact.person_id},c.ownerToken);
+ const link=await core.tool('prepare_candidate_link',{owner:c.owner,list_id:'research-list',source:contact.source,network_id:contact.network_id});
+ assert.deepEqual((await readEvidence({})).body.candidates,[]);
+ assert.equal((await core.confirm(link.id)).state,'linked');
+ assert.equal((await core.confirm(link.id)).state,'linked');
+ const roster=await readEvidence({});
+ assert.equal(roster.status,200);
+ assert.deepEqual(roster.body.candidates.map(row=>row.binding_id),['contact-binding']);
+ const binding={binding_id:'contact-binding'};
+ const message=await request(c.base,'PUT',path+'/send/m.room.message/research-beta',{
+   msgtype:'m.text',body:'The prototype is in beta. api_key=fixture-only-value','com.jkali.from_me':false},c.ownerToken);
+ const found=await readEvidence({...binding,query:'prototype'});
+ assert.equal(found.status,200);
+ const room=found.body.conversations.find(r=>r.room_id===c.room);
+ const quote=room.messages.find(m=>m.event_id===message.event_id);
+ assert.equal(quote.direction,'incoming');
+ assert.match(quote.text,/prototype is in beta/);
+ assert.equal(quote.attributed_to,'central_messenger');
+ assert.equal(quote.attribution_basis,'shared_conversation');
+ assert.equal(room.attribution.owner,c.owner);
+ const used=await readEvidence({view:'central_messenger_usage'});
+ assert.equal(used.status,200);
+ assert.equal(used.body.total_shared_conversations,1);
+ assert.equal(used.body.page_accounts[0].owner,c.owner);
+ assert(used.body.page_accounts[0].incoming>=1);
+ assert(!JSON.stringify(used.body).includes('prototype'));
+ assert(!JSON.stringify(found.body).includes('fixture-only-value'));
+ const stage=await core.tool('prepare_candidate_stage',{...binding,list_id:'research-list',room_id:c.room,event_id:message.event_id,stage:'Follow up'});
+ assert.equal((await readEvidence(binding)).body.stage,null);
+ await core.confirm(stage.id);
+ assert.equal((await readEvidence(binding)).body.stage,'Follow up');
+ for(let i=0;i<15;i++){
+   await request(c.base,'PUT',path+'/send/m.room.message/research-progress-'+i,
+     {msgtype:'m.text',body:'Synthetic progress update '+i,'com.jkali.from_me':i%2===0},c.ownerToken);
+ }
+ const recent=(await readEvidence(binding)).body.conversations[0];
+ assert.equal(recent.messages.length,15);assert(recent.earlier);
+ const earlier=await readEvidence({...binding,room_id:c.room,cursor:recent.earlier});
+ assert.equal(earlier.status,200);
+ assert(earlier.body.conversations[0].messages.some(m=>m.event_id===message.event_id));
+ assert(!recent.messages.some(m=>m.event_id===message.event_id));
+ assert.equal((await readEvidence({...binding,query:'prototype'})).body.conversations[0].search.matched_messages,1);
+ await request(c.base,'PUT',path+'/redact/'+encodeURIComponent(message.event_id)+'/research-withdrawn',{},c.ownerToken);
+ const withdrawn=await readEvidence({...binding,query:'prototype'});
+ assert.equal(withdrawn.status,200);
+ assert(!withdrawn.body.conversations.some(r=>r.messages.some(m=>m.event_id===message.event_id)));
+ await request(c.base,'PUT',path+'/state/com.jkali.share_level/',{...sharing,level:'private'},c.ownerToken);
+ const hidden=await readEvidence(binding);
+ assert.equal(hidden.status,200);assert.deepEqual(hidden.body.room_ids,[]);
+ assert.equal((await readEvidence({view:'central_messenger_usage'})).body.total_shared_conversations,0);
+ assert.equal((await readEvidence({...binding,room_id:c.room})).status,400);
+ assert.equal((await readEvidence({action:'confirm',id:stage.id})).status,400);
+ assert.equal((await readEvidence({},c.ownerToken)).status,403);
+ await request(c.base,'PUT',path+'/state/com.jkali.share_level/',sharing,c.ownerToken);
+ const before=domain.settings();
+ const setModelContext=async enabled=>domain.apply(domain.operation('control.settings','control',domain.state().control.revision,{...before,allow_model_context:enabled}));
+ await setModelContext(false);
+ assert.equal((await readEvidence({})).status,400);
+ assert.equal((await readEvidence(binding)).status,400);
+ await setModelContext(before.allow_model_context);
 }finally{fs.unlinkSync(c.callbackPort);await contactService.stop();}
 const pendingContact=await core.tool('prepare_contact_obligation',{list_id:'contact-list',binding_id:'contact-binding',resolved:true});
 await request(c.base,'PUT',contactPath,{...contact,deleted:true},c.ownerToken);await domain.refresh();

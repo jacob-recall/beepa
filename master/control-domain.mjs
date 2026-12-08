@@ -5,7 +5,7 @@ import { createCRMStore } from '../apps/master/crm-store.js';
 import { createCRMMembers } from '../apps/master/crm-members.js';
 import { createCRMBatches } from '../apps/master/crm-batches.js';
 import { readCRMAccount } from '../apps/master/crm-account.js';
-import { canonicalCRMJSON, applyVerifiedCRMOperation, defaultControlSettings, reminderOperationPayload } from '../shared/model/crm.js';
+import { canonicalCRMJSON, applyVerifiedCRMOperation, defaultControlSettings, membershipKey, reminderOperationPayload } from '../shared/model/crm.js';
 import { messageTimestamp, timestampCorrections, queueDetail } from '../shared/model/message_timestamps.js';
 import { sanitize } from '../shared/ui/el.js';
 
@@ -30,11 +30,39 @@ export function message(event,owner,corrections) {
   if(!Number.isSafeInteger(event.origin_server_ts) || typeof event.event_id!=='string') return null;
   const replacement=event.unsigned?.['m.relations']?.['m.replace'];
   const content=replacement?.sender===owner && editContent(replacement.content) ? editContent(replacement.content) : c;
-  return {id:event.event_id, ts:messageTimestamp(event,corrections), from_me:c['com.jkali.from_me']===true,
+  const direction=c['com.jkali.from_me']===true?'outgoing':c['com.jkali.from_me']===false?'incoming':'unknown';
+  const proposal=c['com.jkali.auto_sent_from_proposal'] || c['com.jkali.from_proposal'];
+  const attribution_basis=direction==='outgoing' && typeof proposal==='string' && /^\$[^\s]{1,255}$/.test(proposal)
+    ? 'proposal_reference' : 'shared_conversation';
+  return {id:event.event_id, direction, attributed_to:'central_messenger', attribution_basis, ts:messageTimestamp(event,corrections), from_me:c['com.jkali.from_me']===true,
     version:hash({content,from_me:c['com.jkali.from_me']===true,ts:messageTimestamp(event,corrections)}),
     text:['m.text','m.notice','m.emote'].includes(content.msgtype) ? String(content.body || '') : '['+String(content.msgtype || 'attachment')+']'+(typeof content.body==='string'&&content.body?'\n'+content.body:''),
     proposal:c['com.jkali.auto_sent_from_proposal'] || c['com.jkali.from_proposal'] || null};
 }
+// Rebuild only the message projection. Source freshness, permissions and paging
+// still use the current room state and a fresh timeline read on every request.
+function projectHistory(index, owner, corrections) {
+  const latestEdits=new Map();
+  for(const [editId,entry] of index.edits)if(!index.removed.has(editId)){
+    const old=latestEdits.get(entry.target);if(!old||entry.event.origin_server_ts>=old.origin_server_ts)latestEdits.set(entry.target,entry.event);
+  }
+  const messages=[...index.events.values()].map(original=>{
+    let e=original;
+    const bundled=e.unsigned?.['m.relations']?.['m.replace'];
+    if(bundled&&index.removed.has(bundled.event_id))e={...e,unsigned:{...e.unsigned,'m.relations':{}}};
+    const edit=editContent(latestEdits.get(e.event_id)?.content);
+    return message(edit?{...e,unsigned:{...e.unsigned,'m.relations':{'m.replace':{sender:owner,content:{'m.new_content':edit}}}}}:e,owner,corrections);
+  }).filter(Boolean).sort((a,b)=>a.ts-b.ts||a.id.localeCompare(b.id));
+  const counts={incoming:0,outgoing:0,unknown:0,proposal_marked:0};
+  for(const m of messages){
+    counts[m.direction]++;
+    if(m.attribution_basis==='proposal_reference')counts.proposal_marked++;
+  }
+  index.attributedCounts=counts;
+  index.messages=messages;
+  index.version = hash(messages.map(m => [m.id, m.version]));
+}
+
 // /sync is only an invalidation barrier. We never reconstruct authorization from
 // a possibly limited timeline: every changed room is re-read via its full state
 // endpoint before discovery uses it. Tokens/cache are process-local and discarded
@@ -159,7 +187,7 @@ export class ControlDomain {
     return hash({state:this.state(),roster:this.rosterOwners||[],rooms:[...this.rooms.values()].map(r=>({id:r.id,owner:r.owner,native:r.native,title:r.title,source:r.source,consent:r.consent})).sort((a,b)=>a.id.localeCompare(b.id)),
       accounts:[...this.accounts.entries()].sort(([a],[b])=>a.localeCompare(b)),contacts:this.contacts.slice().sort((a,b)=>canonicalCRMJSON(a).localeCompare(canonicalCRMJSON(b)))});
   }
-  summary(r){return {id:r.id,owner:r.owner,owner_name:this.accountNames[r.owner]||this.ownerNames?.get(r.owner)||null,title:r.title,source:r.source,mode:r.level,unread:r.unread};}
+  summary(r){return {id:r.id,attributed_to:'central_messenger',attribution_basis:'shared_conversation',owner:r.owner,owner_name:this.accountNames[r.owner]||this.ownerNames?.get(r.owner)||null,title:r.title,source:r.source,mode:r.level,unread:r.unread};}
   list(id){const l=this.state().lists[id];assert(l&&!l.archived,'List is unavailable');return l;}
   room(id){const r=this.rooms.get(id);assert(r,'Conversation is no longer shared');return r;}
   async liveRoom(id){
@@ -175,8 +203,8 @@ export class ControlDomain {
   lists({include_archived=false}={}){assert(typeof include_archived==='boolean','Invalid archived-list filter');return Object.values(this.state().lists).filter(l=>include_archived||!l.archived).map(l=>({...l,members:Object.values(this.state().memberships).filter(m=>m.list_id===l.list_id&&!m.removed&&this.allowedOwner(this.state().bindings[m.binding_id]?.owner_mxid)).map(m=>({...m,person:this.state().persons[m.person_id],binding:this.state().bindings[m.binding_id]})),conversations:this.listRooms(l).map(r=>this.summary(r))}));}
   contactMember(list_id,binding_id){
     const b=this.state().bindings[binding_id],l=this.list(list_id);
-    const member=Object.values(this.state().memberships).find(m=>m.list_id===list_id&&!m.removed&&m.binding_id===binding_id);
-    if(!member||!b||b.availability!=='shared'||!this.allowedOwner(b.owner_mxid)||this.accounts.get(b.owner_mxid)?.generation!==b.generation)return null;
+    const member=b?.person_id&&this.state().memberships[membershipKey(list_id,b.person_id)];
+    if(!member||member.removed||member.binding_id!==binding_id||b.availability!=='shared'||!this.allowedOwner(b.owner_mxid)||this.accounts.get(b.owner_mxid)?.generation!==b.generation)return null;
     const contacts=this.contacts.filter(c=>c.owner_mxid===b.owner_mxid&&c.source===b.contact.source&&c.network_id===b.contact.network_id);
     if(contacts.length!==1||contacts[0].contact_version!==b.contact_version)return null;
     const contact=contacts[0],stored=l.contact_obligations?.[binding_id];
@@ -223,6 +251,7 @@ export class ControlDomain {
       assert(Array.isArray(page.chunk),'History unavailable');
       for(const e of page.chunk){
         if(e.sender!==r.owner)continue;
+        if(e.type==='m.room.redaction'||e.unsigned?.redacted_because||e.type==='m.room.message')index.version=null;
         if(e.type==='m.room.redaction') {const target=e.redacts||e.content?.redacts;index.removed.add(target);index.events.delete(target);continue;}
         if(e.unsigned?.redacted_because){index.removed.add(e.event_id);index.events.delete(e.event_id);continue;}
         if(e.type!=='m.room.message'||e.state_key!==undefined)continue;
@@ -240,26 +269,30 @@ export class ControlDomain {
     }
     assert(complete,'Conversation history is still loading. Try again to continue.');
     const corrections=timestampCorrections(r.state,r.owner);
-    const latestEdits=new Map();
-    for(const [editId,entry] of index.edits)if(!index.removed.has(editId)){
-      const old=latestEdits.get(entry.target);if(!old||entry.event.origin_server_ts>=old.origin_server_ts)latestEdits.set(entry.target,entry.event);
+    const correctionKey = JSON.stringify([...corrections]);
+    if (!index.version || index.correctionKey !== correctionKey || index.owner !== r.owner) {
+      projectHistory(index, r.owner, corrections);
+      index.correctionKey = correctionKey;
+      index.owner = r.owner;
     }
-    const messages=[...index.events.values()].map(original=>{
-      let e=original;
-      const bundled=e.unsigned?.['m.relations']?.['m.replace'];
-      if(bundled&&index.removed.has(bundled.event_id))e={...e,unsigned:{...e.unsigned,'m.relations':{}}};
-      const edit=editContent(latestEdits.get(e.event_id)?.content);
-      return message(edit?{...e,unsigned:{...e.unsigned,'m.relations':{'m.replace':{sender:r.owner,content:{'m.new_content':edit}}}}}:e,r.owner,corrections);
-    }).filter(Boolean).sort((a,b)=>a.ts-b.ts||a.id.localeCompare(b.id));
-    index.messages=messages;
+    const messages = index.messages;
     let end=messages.length;
     if(cursor){let anchor;try{anchor=JSON.parse(Buffer.from(cursor,'base64url').toString());}catch{throw new Error('Invalid history cursor');}
       assert(anchor.room===id,'History cursor belongs to another conversation');end=messages.findIndex(m=>m.id===anchor.before);
       assert(end>=0,'History changed. Reopen the latest messages.');}
     const begin=Math.max(0,end-limit),slice=messages.slice(begin,end);
     const source=this.sourceStatus(r.owner),tracking=this.tracking(r);
-    return {conversation:this.summary(r),messages:slice,version:hash(messages.map(m=>[m.id,m.version])),cursor:begin?Buffer.from(JSON.stringify({room:id,before:slice[0].id})).toString('base64url'):null,start:index.cursor,complete:begin===0,
-      availability:{...source,checked_at:this.clock(),mirror_caught_up:true,native_history_complete:source.fresh&&tracking.fresh&&tracking.complete&&tracking.all_messages_included&&tracking.messages.length===messages.length,
+    const nativeComplete=Boolean(source.fresh && tracking.fresh && tracking.complete &&
+      tracking.all_messages_included && tracking.messages.length===messages.length);
+    const first=messages[0], nativeStart=nativeComplete && !index.removed.size ? tracking.messages[0] : null;
+    const opener=nativeStart?index.events.get(nativeStart.event_id):null;
+    const startMessage=opener?message(opener,r.owner,corrections):null;
+    const attribution={attributed_to:'central_messenger',basis:'shared_conversation',owner:r.owner,
+      counts:{...index.attributedCounts},first_observed:first?{event_id:first.id,timestamp:first.ts,direction:first.direction,attribution_basis:first.attribution_basis}:null,
+      start:startMessage && startMessage.direction!=='unknown'?{event_id:nativeStart.event_id,timestamp:nativeStart.timestamp,
+        direction:startMessage.direction,attribution_basis:startMessage.attribution_basis,basis:'complete_native_history'}:null};
+    return {conversation:this.summary(r),attribution,messages:slice.map(m=>({...m})),version:index.version,cursor:begin?Buffer.from(JSON.stringify({room:id,before:slice[0].id})).toString('base64url'):null,start:index.cursor,complete:begin===0,
+      availability:{...source,checked_at:this.clock(),mirror_caught_up:true,native_history_complete:nativeComplete,
         coverage:tracking.coverage,available_count:messages.length,oldest_at:messages[0]?.ts??null,newest_at:messages.at(-1)?.ts??null}};
   }
   async searchHistory(id,query){
@@ -270,7 +303,7 @@ export class ControlDomain {
     assert(terms.length>0&&terms.length<=12,'Use a few distinctive topic words');
     const hits=messages.map((m,i)=>{const text=normalize(m.text);return {i,score:terms.filter(t=>text.includes(t)).length};}).filter(h=>h.score>0).sort((a,b)=>b.score-a.score||b.i-a.i);
     const selected=new Set();for(const {i} of hits.slice(0,12))for(let n=Math.max(0,i-2);n<=Math.min(messages.length-1,i+2);n++)selected.add(n);
-    return {...base,messages:[...selected].sort((a,b)=>a-b).map(i=>messages[i]),cursor:null,search:{query,matched_messages:hits.length,returned_matches:Math.min(hits.length,12),truncated:hits.length>12,scanned_messages:messages.length},complete:base.availability.native_history_complete};
+    return {...base,messages:[...selected].sort((a,b)=>a-b).map(i=>({...messages[i]})),cursor:null,search:{query,matched_messages:hits.length,returned_matches:Math.min(hits.length,12),truncated:hits.length>12,scanned_messages:messages.length},complete:base.availability.native_history_complete};
   }
   async prepareSend({room_id,body}){
     const r=await this.liveRoom(room_id);assert(typeof body==='string'&&body.trim()&&body.length<=8000&&sanitize(body.slice(0,4000))+sanitize(body.slice(4000))===body&&!body.startsWith('!'),'Use visible message text, up to 8000 characters');
@@ -300,7 +333,7 @@ export class ControlDomain {
   async validateReviewScope(d){
     if(['send','batch','contact'].includes(d.kind))assert(this.settings().sending_mode==='draft_confirm','Control is in read-only mode');
     if(d.kind==='send')return this.validateSend(d);
-    if(d.kind==='contact'){await this.liveContact(d.plan.binding);return this.members.validate(d.plan);}
+    if(d.kind==='contact'||d.kind==='candidate_link'){await this.liveContact(d.plan.binding);return this.members.validate(d.plan);}
     if(d.kind==='batch'){
       for(const item of d.manifest.items){
         const binding=this.state().bindings[item.binding_id];assert(binding,'Contact binding unavailable');await this.liveContact(binding);
@@ -324,7 +357,11 @@ export class ControlDomain {
           &&member&&!member.removed&&member.operation_id===scope.operation_id&&member.binding_id===scope.binding_id
           &&this.list(member.list_id).revision===scope.list_revision,'List assignment or account access changed. Review the removal again.');
       }
-      if(d.operation.payload.room_id)await this.liveRoom(d.operation.payload.room_id);
+      if(d.operation.type==='candidate.stage'){
+        const p=d.operation.payload;
+        const {event}=await this.stageEvidence(p);
+        assert(event.version===p.event_version,'The cited message changed. Review the stage again.');
+      }else if(d.operation.payload.room_id)await this.liveRoom(d.operation.payload.room_id);
       if(d.operation.type==='list.contact_obligation'){
         const entry=this.contactMember(d.operation.entity_id,d.operation.payload.binding_id);
         assert(entry,'Shared list contact is unavailable');await this.liveContact(entry.binding);
@@ -489,6 +526,131 @@ export class ControlDomain {
     const l=this.list(list_id),u=(await this.updates(list_id)).find(u=>u.id===room_id);
     assert(u?.seen_checkpoint,'No verified message checkpoint is available');
     return this.operation('list.seen',list_id,l.revision,u.seen_checkpoint);
+  }
+  candidateStage(entry) {
+    const stage = this.state().candidate_stages?.[entry.member.operation_id];
+    return stage?.binding_revision === entry.binding.revision ? stage : null;
+  }
+  async stageEvidence({list_id, binding_id, room_id, event_id}) {
+    const activity = await this.candidateActivity(list_id, binding_id, {room_id});
+    const event = activity.conversations[0]?.messages.find(m => m.event_id === event_id);
+    assert(event, 'Choose a message from the most recent page of this shared conversation');
+    return {entry:this.contactMember(list_id, binding_id), event};
+  }
+  candidateRoster(listId, after = '') {
+    assert(typeof after === 'string' && after.length <= 128, 'Invalid roster cursor');
+    const list = this.list(listId);
+    const members = Object.values(this.state().memberships)
+      .filter(m => !m.removed && m.list_id === listId && m.binding_id > after)
+      .sort((a, b) => a.binding_id < b.binding_id ? -1 : a.binding_id > b.binding_id ? 1 : 0);
+    const candidates = [];
+    for (const member of members) {
+      const entry = this.contactMember(listId, member.binding_id);
+      if (!entry) continue;
+      candidates.push({person_id: member.person_id, binding_id: member.binding_id,
+        label:this.state().persons[member.person_id].label, owner:entry.binding.owner_mxid,
+        source:entry.contact.source, stage:this.candidateStage(entry)?.stage ?? null});
+      if (candidates.length > 50) break;
+    }
+    const next = candidates.length > 50 ? candidates[49].binding_id : null;
+    return {schema:1, list_id:listId, list_revision:list.revision, after:next, candidates:candidates.slice(0,50)};
+  }
+  candidateRooms(listId, entry) {
+    const watches=this.list(listId).watches;
+    return this.memberRooms(entry.member).filter(room=>room.source===entry.binding.contact.source
+      && watches?.[room.id]?.enabled!==false).sort((a,b)=>a.id.localeCompare(b.id));
+  }
+
+  async centralMessengerUsage(listId, after='') {
+    // Count a shared room once even when multiple approved bindings resolve to it.
+    const scope=()=>{
+      const list=this.list(listId), rooms=new Map();
+      for(const m of Object.values(this.state().memberships)){
+        if(m.list_id!==listId || m.removed)continue;
+        const entry=this.contactMember(listId,m.binding_id);
+        if(!entry)continue;
+        for(const room of this.candidateRooms(listId,entry)){
+          if(!rooms.has(room.id))rooms.set(room.id,{room,entries:[]});
+          rooms.get(room.id).entries.push(entry);
+        }
+      }
+      const items=[...rooms.values()].sort((a,b)=>a.room.id.localeCompare(b.room.id));
+      const version=hash([listId,items.map(({room,entries})=>[room.id,room.owner,room.native,room.source,
+        entries.map(e=>[e.member.binding_id,e.member.operation_id,e.binding.revision,e.binding.generation]).sort((a,b)=>a[0].localeCompare(b[0]))])]);
+      return {items,version};
+    };
+    const {items,version}=scope(),cursorFor=id=>hash([version,id]);
+    const anchor=after?items.findIndex(({room})=>cursorFor(room.id)===after):-1;
+    assert(!after || anchor>=0,'Usage scope changed. Restart the report.');
+    const page=items.slice(anchor+1,anchor+6),accounts=new Map(),verified=new Set();
+    for(const {room,entries} of page){
+      const {binding}=entries[0];
+      if(!verified.has(binding.binding_id)){
+        await this.liveContact(binding);
+        verified.add(binding.binding_id);
+      }
+      await this.liveRoom(room.id);
+      const {attribution}=await this.history(room.id,1);
+      let account=accounts.get(room.owner);
+      if(!account){
+        account={owner:room.owner,conversations:0,messages:0,incoming:0,outgoing:0,unknown_direction:0,
+          proposal_marked:0,owner_started:0,other_party_started:0,unknown_start:0};
+        accounts.set(room.owner,account);
+      }
+      const c=attribution.counts;
+      account.conversations++;account.messages+=c.incoming+c.outgoing+c.unknown;
+      account.incoming+=c.incoming;account.outgoing+=c.outgoing;account.unknown_direction+=c.unknown;
+      account.proposal_marked+=c.proposal_marked;
+      if(!attribution.start)account.unknown_start++;
+      else if(attribution.start.direction==='outgoing')account.owner_started++;
+      else account.other_party_started++;
+    }
+    await this.refresh();
+    scopeAssert(scope().version===version,'Usage scope changed. Restart the report.');
+    return {list_id:listId,attributed_to:'central_messenger',basis:'shared_conversation',checked_at:this.clock(),
+      total_shared_conversations:items.length,page_conversations:page.length,page_accounts:[...accounts.values()],
+      after:anchor+1+page.length<items.length?cursorFor(page.at(-1).room.id):null};
+  }
+  async candidateActivity(listId, bindingId, {room_id, cursor, query} = {}) {
+    assert(typeof listId === 'string' && typeof bindingId === 'string', 'List and contact binding required');
+    assert(!cursor || (room_id && !query), 'Use a history cursor with its original room');
+    const entry = this.contactMember(listId, bindingId);
+    assert(entry, 'Candidate is unavailable in this list');
+    await this.liveContact(entry.binding);
+    const rooms = this.candidateRooms(listId, entry);
+    const conversations = [];
+    const selected = room_id ? rooms.filter(room => room.id === room_id) : rooms.slice(0, 10);
+    assert(!room_id || selected.length === 1, 'Conversation is unavailable for this binding');
+    for (const room of selected) {
+      await this.liveRoom(room.id);
+      const history = query ? await this.searchHistory(room.id, query) : await this.history(room.id, 15, cursor || null);
+      conversations.push({
+        room_id: room.id, owner: room.owner, source: room.source, title: room.title,
+        attribution:history.attribution, history_version: history.version, availability: history.availability, earlier: history.cursor,
+        ...(query ? {search:history.search} : {}),
+        messages: history.messages.map(m => ({
+          event_id: m.id, version: m.version, timestamp: m.ts,
+          direction: m.direction ?? (m.from_me ? 'outgoing' : 'incoming'), attributed_to:'central_messenger',
+          attribution_basis:m.attribution_basis ?? 'shared_conversation', text: m.text
+        }))
+      });
+    }
+    // Discovery and the canonical list may have changed during multiple source reads.
+    await this.refresh();
+    const current = this.contactMember(listId, bindingId);
+    scopeAssert(current && current.member.operation_id === entry.member.operation_id
+      && current.binding.revision === entry.binding.revision
+      && canonicalCRMJSON(this.candidateRooms(listId,current).map(r => r.id)) === canonicalCRMJSON(rooms.map(r => r.id)),
+      'Candidate scope changed. Read again.');
+    return {
+      schema: 1, checked_at: this.clock(), list_id: listId, binding_id: bindingId,
+      person_id: current.binding.person_id, label: this.state().persons[current.binding.person_id].label,
+      owner: current.binding.owner_mxid, generation: current.binding.generation,
+      conversation_count: rooms.length, room_ids: rooms.map(r => r.id), more_conversations: rooms.length > conversations.length,
+      source_status: this.sourceStatus(current.binding.owner_mxid),
+      stage: this.candidateStage(current)?.stage ?? null,
+      follow_up_due_at: current.obligation?.due_at ?? null, conversations
+    };
   }
   async personContext(person_id,owner=null){
     const person=this.state().persons[person_id];assert(person,'Person unavailable');

@@ -81,6 +81,18 @@ function fixture() {
 let passed=0, failed=0;
 async function test(name,run) { try {await run(); passed++;} catch(error) {failed++; console.error('FAIL crm_members:',name,'\n',error.stack);} }
 
+await test('evidence-only links can be added, retried and removed without changing source permissions',async()=>{
+  const h=fixture();
+  h.addEvent(operation('research-list','list.create','research',0,{name:'Candidate conversations',purpose:'monitoring'}));
+  await assert.rejects(h.members.planAddition({listId:'list',contact:h.contact,evidenceOnly:true}),/monitoring/);
+  const plan=await h.members.planAddition({listId:'research',contact:h.contact,evidenceOnly:true});
+  for(let i=0;i<2;i++) assert.equal((await h.members.execute(plan)).state,'linked');
+  const member=h.store.snapshot().state.memberships[membershipKey('research',plan.binding.person_id)];
+  assert.equal(member.evidence_only,true);assert(!member.direct_request);
+  await h.members.applyChange(operation('unlink','member.remove',member.membership_id,member.revision,{list_id:'research',person_id:plan.binding.person_id}));
+  assert(h.store.snapshot().state.memberships[membershipKey('research',plan.binding.person_id)].removed);
+  assert.deepEqual(h.direct(),[]);
+});
 await test('real reducer stores prepare, membership, commit in that order',async()=>{
   const h=fixture(),plan=await h.plan();
   const result=await h.members.execute(plan);

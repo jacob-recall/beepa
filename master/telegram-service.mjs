@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ControlDomain, defaultMonitoring, hash } from './control-domain.mjs';
-import { ControlCore } from './control-core.mjs';
+import { ControlCore, redactModelValue } from './control-core.mjs';
 
 import {pathToFileURL} from 'node:url';
 
@@ -65,8 +65,18 @@ async function handle(data){
   }
   if(data.action==='cancel')return core.cancel(data.id);
   await domain.refresh();
+  if (['candidate_activity', 'candidate_roster', 'central_messenger_usage'].includes(data.action)) {
+    const checkContext = () => {
+      if (data.hosted_reader && domain.settings().allow_model_context !== true) throw Error('Hosted context is disabled');
+    };
+    checkContext();
+    const result = data.action === 'candidate_roster' ? domain.candidateRoster(data.list_id, data.after)
+      : data.action === 'central_messenger_usage' ? await domain.centralMessengerUsage(data.list_id, data.after)
+      : await domain.candidateActivity(data.list_id, data.binding_id, data);
+    checkContext();
+    return data.hosted_reader ? redactModelValue(result) : result;
+  }
   if(data.action==='ping')return core.tool('account_health',data.account===undefined?{}:{account:data.account});
-  await domain.hydrateAccounts();
   if(data.action==='rules')return {rules:domain.rules()};
   if(data.action==='contact_rules')return {rules:domain.contactRules()};
   if(data.action==='contact_notification'){

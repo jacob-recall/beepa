@@ -66,7 +66,7 @@ async def qualify(directory):
     seen = []
 
     def worker(request):
-        assert request["list_id"] == "research" and request["hosted_reader"] is True
+        assert request["list_id"] == (None if request["action"] == "central_messenger_usage" else "research") and request["hosted_reader"] is True
         seen.append(request)
         if request["action"] == "candidate_roster":
             return {"candidates": [{"binding_id": "dev"}], "after": None}
@@ -84,7 +84,7 @@ async def qualify(directory):
                    "BEEPA_READER_TOKEN_FILE": str(Path(directory) / "operator" / "reader.token"),
                    "BEEPA_READER_PORT": str(http.server_port)}
             for _ in range(2):
-                subprocess.run([sys.executable, CONNECTOR, "--configure", "research"], check=True, env=env)
+                subprocess.run([sys.executable, CONNECTOR, "--configure", "research", "--configure-usage"], check=True, env=env)
             async with stdio_client(StdioServerParameters(command=sys.executable, args=[CONNECTOR], env=env)) as streams:
                 async with ClientSession(*streams) as session:
                     await session.initialize()

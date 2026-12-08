@@ -287,7 +287,7 @@ export class ControlDomain {
     const first=messages[0], nativeStart=nativeComplete && !index.removed.size ? tracking.messages[0] : null;
     const opener=nativeStart?index.events.get(nativeStart.event_id):null;
     const startMessage=opener?message(opener,r.owner,corrections):null;
-    const attribution={attributed_to:'central_messenger',basis:'shared_conversation',owner:r.owner,
+    const attribution={attributed_to:'central_messenger',basis:'shared_conversation',owner:r.owner,conversation_ref:hash([r.owner,r.id]),
       counts:{...index.attributedCounts},first_observed:first?{event_id:first.id,timestamp:first.ts,direction:first.direction,attribution_basis:first.attribution_basis}:null,
       start:startMessage && startMessage.direction!=='unknown'?{event_id:nativeStart.event_id,timestamp:nativeStart.timestamp,
         direction:startMessage.direction,attribution_basis:startMessage.attribution_basis,basis:'complete_native_history'}:null};
@@ -564,14 +564,21 @@ export class ControlDomain {
   async centralMessengerUsage(listId, after='') {
     // Count a shared room once even when multiple approved bindings resolve to it.
     const scope=()=>{
-      const list=this.list(listId), rooms=new Map();
-      for(const m of Object.values(this.state().memberships)){
-        if(m.list_id!==listId || m.removed)continue;
-        const entry=this.contactMember(listId,m.binding_id);
-        if(!entry)continue;
-        for(const room of this.candidateRooms(listId,entry)){
-          if(!rooms.has(room.id))rooms.set(room.id,{room,entries:[]});
-          rooms.get(room.id).entries.push(entry);
+      const rooms=new Map();
+      if(listId===null){
+        for(const room of this.rooms.values()){
+          if(this.allowedOwner(room.owner))rooms.set(room.id,{room,entries:[]});
+        }
+      }else{
+        this.list(listId);
+        for(const m of Object.values(this.state().memberships)){
+          if(m.list_id!==listId || m.removed)continue;
+          const entry=this.contactMember(listId,m.binding_id);
+          if(!entry)continue;
+          for(const room of this.candidateRooms(listId,entry)){
+            if(!rooms.has(room.id))rooms.set(room.id,{room,entries:[]});
+            rooms.get(room.id).entries.push(entry);
+          }
         }
       }
       const items=[...rooms.values()].sort((a,b)=>a.room.id.localeCompare(b.room.id));
@@ -582,10 +589,10 @@ export class ControlDomain {
     const {items,version}=scope(),cursorFor=id=>hash([version,id]);
     const anchor=after?items.findIndex(({room})=>cursorFor(room.id)===after):-1;
     assert(!after || anchor>=0,'Usage scope changed. Restart the report.');
-    const page=items.slice(anchor+1,anchor+6),accounts=new Map(),verified=new Set();
+    const page=items.slice(anchor+1,anchor+6),accounts=new Map(),verified=new Set(),conversations=[];
     for(const {room,entries} of page){
-      const {binding}=entries[0];
-      if(!verified.has(binding.binding_id)){
+      const binding=entries[0]?.binding;
+      if(binding && !verified.has(binding.binding_id)){
         await this.liveContact(binding);
         verified.add(binding.binding_id);
       }
@@ -598,6 +605,9 @@ export class ControlDomain {
         accounts.set(room.owner,account);
       }
       const c=attribution.counts;
+      conversations.push({conversation_ref:hash([room.owner,room.id]),owner:room.owner,source:room.source,
+        counts:c,first_observed_at:attribution.first_observed?.timestamp??null,
+        start_direction:attribution.start?.direction??null});
       account.conversations++;account.messages+=c.incoming+c.outgoing+c.unknown;
       account.incoming+=c.incoming;account.outgoing+=c.outgoing;account.unknown_direction+=c.unknown;
       account.proposal_marked+=c.proposal_marked;
@@ -607,8 +617,12 @@ export class ControlDomain {
     }
     await this.refresh();
     scopeAssert(scope().version===version,'Usage scope changed. Restart the report.');
-    return {list_id:listId,attributed_to:'central_messenger',basis:'shared_conversation',checked_at:this.clock(),
-      total_shared_conversations:items.length,page_conversations:page.length,page_accounts:[...accounts.values()],
+    const totals=new Map();
+    for(const {room} of items)totals.set(room.owner,(totals.get(room.owner)||0)+1);
+    return {scope:listId===null?'all_shared':'candidate_list',list_id:listId,
+      conversations_by_owner:[...totals].map(([owner,conversations])=>({owner,conversations})),
+      attributed_to:'central_messenger',basis:'shared_conversation',checked_at:this.clock(),
+      total_shared_conversations:items.length,page_conversations:page.length,conversations,page_accounts:[...accounts.values()],
       after:anchor+1+page.length<items.length?cursorFor(page.at(-1).room.id):null};
   }
   async candidateActivity(listId, bindingId, {room_id, cursor, query} = {}) {

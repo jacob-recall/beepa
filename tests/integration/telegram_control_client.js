@@ -310,8 +310,8 @@ try{
  const readSettings=(await editContact({action:'tool',name:'settings'})).body;assert.equal(readSettings.settings.notifications_enabled,false);
 
  // Drive the enrolled reader through the HTTP facade, worker and two real test homeservers.
- const readEvidence=async(fields,who=c.reader)=>{
-   const response=await fetch(c.enrollBase+'/admin/recruiting/read',{method:'POST',
+ const readEvidence=async(fields,who=c.reader,route='read')=>{
+   const response=await fetch(c.enrollBase+'/admin/recruiting/'+route,{method:'POST',
      headers:{'Content-Type':'application/json',Authorization:'Bearer '+who},body:JSON.stringify(fields)});
    assert.equal(response.headers.get('cache-control'),'no-store');
    return {status:response.status,body:await response.json()};
@@ -319,6 +319,11 @@ try{
  await domain.apply(domain.operation('list.create','research-list',0,{name:'Research fixture',purpose:'monitoring'}));
  assert.deepEqual((await readEvidence({})).body.candidates,[]);
  await request(c.base,'PUT',path+'/state/com.jkali.profile/',{id:contact.person_id},c.ownerToken);
+ const beforeEnrollment=await readEvidence({},c.usage_reader,'usage');
+ assert.equal(beforeEnrollment.status,200);
+ assert(beforeEnrollment.body.conversations_by_owner.find(a=>a.owner===c.owner)?.conversations>=1);
+ assert.equal((await readEvidence({},c.reader,'usage')).status,403);
+ assert.equal((await readEvidence({},c.usage_reader)).status,403);
  const link=await core.tool('prepare_candidate_link',{owner:c.owner,list_id:'research-list',source:contact.source,network_id:contact.network_id});
  assert.deepEqual((await readEvidence({})).body.candidates,[]);
  assert.equal((await core.confirm(link.id)).state,'linked');

@@ -65,6 +65,14 @@ class ApiTests(unittest.TestCase):
                            ({'binding_id':'b','room_id':'r','cursor':'c'},dict(action='candidate_activity',binding_id='b',room_id='r',cursor='c'))]:
     self.assertEqual(self.request(json.dumps(fields),credential,path),(200,{'schema':1}))
     worker.assert_called_with(dict(expected,list_id='selected',hosted_reader=True))
+   usage='/admin/recruiting/usage'
+   usage_config=Path(directory)/'central-usage.local.json'
+   usage_config.write_text(json.dumps({'scope':'all_shared','token_sha256':hashlib.sha256(b'counts').hexdigest()}))
+   self.assertEqual(self.request('{}',credential,usage)[0],403)
+   self.assertEqual(self.request('{}','counts',path)[0],403)
+   self.assertEqual(self.request('{"binding_id":"b"}','counts',usage)[0],400)
+   self.assertEqual(self.request('{}','counts',usage)[0],200)
+   worker.assert_called_with(dict(action='central_messenger_usage',list_id=None,after='',hosted_reader=True))
    def rotate(query):
     config.write_text(json.dumps({'token_sha256':digest,'list_id':'replacement'}))
     return {'private':'hidden'}

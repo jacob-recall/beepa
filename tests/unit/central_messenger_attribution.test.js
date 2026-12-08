@@ -28,5 +28,14 @@ try {
   domain.histories.clear();
   assert.deepEqual((await domain.history(id,1)).attribution,final.attribution);
   assert.equal(final.attribution.owner,r.owner);
+  const usage=await domain.centralMessengerUsage(null);
+  assert.equal(usage.scope,'all_shared');
+  assert.equal(usage.total_shared_conversations,2,'shared rooms count before any candidate is enrolled');
+  assert.deepEqual(usage.conversations_by_owner.map(a=>a.conversations),[1,1]);
+  assert.equal(usage.page_accounts.find(a=>a.owner===r.owner).unknown_start,1);
+  assert.equal(usage.page_accounts.find(a=>a.owner!==r.owner).other_party_started,1);
+  assert(!JSON.stringify(usage).includes('exact message'));
+  domain.allowedOwner=o=>o===r.owner;
+  assert.equal((await domain.centralMessengerUsage(null)).total_shared_conversations,1);
   assert.equal(h.writes.length,0);
 } finally {h.close();}

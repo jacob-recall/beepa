@@ -950,20 +950,23 @@ _notifications_service = None
 _notifications_init_lock = RLock()
 
 
-def _recruiting_scope(bearer):
+def _recruiting_scope(bearer, usage=False):
     """Only the hash of the integration credential lives on this server."""
     if not bearer:
         raise HttpError(401, 'Recruiting reader authentication required')
     try:
-        with open(os.path.join(DATA_DIR, 'recruiting-reader.local.json')) as stream:
+        filename = 'central-usage.local.json' if usage else 'recruiting-reader.local.json'
+        with open(os.path.join(DATA_DIR, filename)) as stream:
             config = json.load(stream)
         digest = hashlib.sha256(bearer.encode()).hexdigest()
         if (isinstance(config, dict) and isinstance(config.get('token_sha256'), str)
                 and re.fullmatch('[0-9a-f]{64}', config['token_sha256'])
-                and hmac.compare_digest(digest, config['token_sha256'])
-                and isinstance(config.get('list_id'), str)
-                and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', config['list_id'])):
-            return config['list_id']
+                and hmac.compare_digest(digest, config['token_sha256'])):
+            if usage and config.get('scope') == 'all_shared':
+                return None
+            if not usage and isinstance(config.get('list_id'), str) and re.fullmatch(
+                    r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', config['list_id']):
+                return config['list_id']
     except (OSError, ValueError):
         pass
     raise HttpError(403, 'Recruiting reader unavailable')
@@ -1043,7 +1046,7 @@ def _make_handler():
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
-            if self.path == '/admin/recruiting/read':
+            if self.path in ('/admin/recruiting/read', '/admin/recruiting/usage'):
                 self.send_header('Cache-Control', 'no-store')
             if cors:
                 self._cors()
@@ -1099,18 +1102,23 @@ def _make_handler():
                 self._json(404, {"error": "not found"})
 
         def do_POST(self):
-            if self.path in ('/admin/recruiting/read', '/admin/control', '/admin/notifications', '/admin/notifications/receipt'):
+            if self.path in ('/admin/recruiting/read', '/admin/recruiting/usage', '/admin/control', '/admin/notifications', '/admin/notifications/receipt'):
                 return self._post()
             with _admin_mutation_lock:
                 return self._post()
 
         def _post(self):
-            if self.path == '/admin/recruiting/read':
+            if self.path in ('/admin/recruiting/read', '/admin/recruiting/usage'):
                 try:
                     token = self._bearer()
-                    scope = _recruiting_scope(token)
+                    usage = self.path == '/admin/recruiting/usage'
+                    scope = _recruiting_scope(token, usage)
                     data = self._read_json_body()
-                    if ('binding_id' in data and set(data) <= {'binding_id', 'query', 'room_id', 'cursor'}
+                    if usage:
+                        if set(data) - {'after'} or not isinstance(data.get('after',''), str) or len(data.get('after','')) > 64:
+                            raise ValueError('Invalid usage cursor')
+                        query = {'action':'central_messenger_usage', 'after':data.get('after','')}
+                    elif ('binding_id' in data and set(data) <= {'binding_id', 'query', 'room_id', 'cursor'}
                             and all(isinstance(v, str) and 0 < len(v) < 2048 for v in data.values())
                             and ('cursor' not in data or ('room_id' in data and 'query' not in data))):
                         query = dict(data, action='candidate_activity')
@@ -1122,7 +1130,7 @@ def _make_handler():
                     else:
                         raise ValueError('Invalid recruiting read')
                     result = _control_request(dict(query, list_id=scope, hosted_reader=True))
-                    if _recruiting_scope(token) != scope:
+                    if _recruiting_scope(token, usage) != scope:
                         raise HttpError(403, 'Recruiting reader scope changed')
                     self._json(200, result)
                 except HttpError as error:

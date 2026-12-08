@@ -33,8 +33,12 @@ message. The original network stays in `source`.
 
 For “whose conversations were these?”, call `central_messenger_usage` and
 continue with its `after` cursor until null. Sum the `page_accounts` counters
-by owner. `total_shared_conversations` covers the whole authorized list on
-each page. Each room counts once even when multiple bindings match. Counts
+by owner. `total_shared_conversations` covers the whole selected scope on
+each page. The default scope is `all_shared`, including currently shared rooms
+without any CRM membership. `conversations_by_owner` returns the complete room
+counts on the first page. Each page also identifies its rooms by a stable
+`conversation_ref`, which can be matched to candidate evidence when authorized. Select `candidate_list` to restrict the same report
+to current candidate bindings. Each room counts once even when multiple bindings match. Counts
 cover visible mirror events, with edits folded and redactions excluded. Each
 page reflects its read time. A scope change invalidates the cursor. A revoked
 room disappears from future reports. The report is a current view and does
@@ -64,12 +68,16 @@ The manager can ask for a stage change separately in Telegram. The draft cites o
 | `{"binding_id":"<id>","query":"prototype"}` | Topic matches and neighboring turns in the returned rooms, with scan and truncation counts. |
 | `{"binding_id":"<id>","room_id":"<room>","cursor":"<earlier>"}` | An earlier page from that bound room. Omit cursor for its latest page. Supply `query` in place of `cursor` to search one room. |
 
-All requests are `POST /admin/recruiting/read`. The connector reads a dedicated bearer from a mode-0600 local file and accepts no URL or credential through a tool argument. The master holds a SHA-256 digest and the single list ID. It verifies them again before returning the response. Disabling hosted model context disables this reader. The server applies the same credential masking as the Telegram model path. Removing the list binding or excluding its account removes it from subsequent reads. Returned information can enter the selected ChatGPT conversation and is subject to its retention settings. Revocation cannot remove information already delivered there.
+Candidate and list-scoped requests use `POST /admin/recruiting/read`.
+For all-shared accounting use `POST /admin/recruiting/usage` with a separate
+aggregate-only bearer, an empty JSON object or an `after` cursor. That endpoint
+returns counts for currently permitted accounts. It returns no message bodies,
+contact labels, or room IDs. Each bearer is valid only on its own route. The connector reads a dedicated bearer from a mode-0600 local file and accepts no URL or credential through a tool argument. The master holds a SHA-256 digest and the single list ID. It verifies them again before returning the response. Disabling hosted model context disables this reader. The server applies the same credential masking as the Telegram model path. Removing the list binding or excluding its account removes it from subsequent reads. Returned information can enter the selected ChatGPT conversation and is subject to its retention settings. Revocation cannot remove information already delivered there.
 
-The checkout includes the [desktop MCP server](../master/recruiting_mcp.py), the [HTTP facade](../master/enroll.py) and a [synthetic client qualification](../tests/qualification/recruiting_mcp.py). On another master with these versions deployed, create a monitoring list via a reviewed list change, read its canonical ID, then run the commands below in the checkout as the desktop operator. The configuration command creates a private credential and refuses to replace an existing reader with a different scope. The master process and the configuration command must use the same `BEEPA_MASTER_STATE_DIR`. The default plaintext token belongs in the operator’s own `~/.config/beepa` directory. Remove `recruiting-reader.local.json` from the master state directory to disable the integration immediately.
+The checkout includes the [desktop MCP server](../master/recruiting_mcp.py), the [HTTP facade](../master/enroll.py) and a [synthetic client qualification](../tests/qualification/recruiting_mcp.py). On another master with these versions deployed, create a monitoring list via a reviewed list change, read its canonical ID, then run the commands below in the checkout as the desktop operator. The configuration command creates a private credential and refuses to replace an existing reader with a different scope. The master process and the configuration command must use the same `BEEPA_MASTER_STATE_DIR`. The default plaintext token belongs in the operator’s own `~/.config/beepa` directory. Remove `recruiting-reader.local.json` or `central-usage.local.json` from the master state directory to revoke the corresponding capability immediately.
 
 ```sh
-uv run master/recruiting_mcp.py --configure "$list_id"
+uv run master/recruiting_mcp.py --configure "$list_id" --configure-usage
 codex mcp add beepa-conversations -- "$(command -v uv)" run "$PWD/master/recruiting_mcp.py"
 ```
 

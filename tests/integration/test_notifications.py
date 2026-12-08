@@ -100,6 +100,9 @@ try:
     code,result=http_json(control_url(),'POST',token,data)
     assert code==200,(code,result)
     return result
+   usage_reader='fixture-counts-only'
+   (Path(SANDBOX['master_dir'])/'central-usage.local.json').write_text(json.dumps({
+    'scope':'all_shared','token_sha256':hashlib.sha256(usage_reader.encode()).hexdigest()}))
    reader='fixture-research-reader'
    (Path(SANDBOX['master_dir'])/'recruiting-reader.local.json').write_text(json.dumps({
     'list_id':'research-list','token_sha256':hashlib.sha256(reader.encode()).hexdigest()}))
@@ -110,7 +113,7 @@ try:
    with patch.object(enroll._notifications_service,'canonical',callback),patch.object(enroll,'_request',sandbox_request):
     for who in (alice,TOK['MASTER_BOB_TOKEN']):assert http_json(base+'/admin/notifications','POST',who,{'action':'control_dispatcher'})[0]==403
     subprocess.run(['node',str(Path(__file__).with_name('telegram_control_client.js'))],input=json.dumps({
-     'base':MASTER_HS,'enrollBase':base,'token':token,'manager':manager,'owner':owner,'ownerToken':alice,'space':space,'room':room,'proposals':proposals,'callbackPort':str(callback_port),'reader':reader}),text=True,check=True)
+     'base':MASTER_HS,'enrollBase':base,'token':token,'manager':manager,'owner':owner,'ownerToken':alice,'space':space,'room':room,'proposals':proposals,'callbackPort':str(callback_port),'reader':reader,'usage_reader':usage_reader}),text=True,check=True)
   after_control=len(sent);assert after_control>3
   # Following the handoff, canonical rules own the projection. The synthetic
   # controller has shut down; return the now-empty authorized monitoring scope.

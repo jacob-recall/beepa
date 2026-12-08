@@ -52,6 +52,7 @@ master/.provision-state.local
 master/enrollments.local
 master/recovery.local.json
 master/recruiting-reader.local.json
+master/central-usage.local.json
 master/recovery.local.json.lock
 master/runtime/
 

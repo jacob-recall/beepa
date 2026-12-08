@@ -6,8 +6,7 @@ import { createCRMMembers } from '../apps/master/crm-members.js';
 import { createCRMBatches } from '../apps/master/crm-batches.js';
 import { readCRMAccount } from '../apps/master/crm-account.js';
 import { canonicalCRMJSON, applyVerifiedCRMOperation, defaultControlSettings, reminderOperationPayload } from '../shared/model/crm.js';
-import { messageTimestamp, timestampCorrections } from '../shared/model/message_timestamps.js';
-import { queueDetail } from '../shared/model/sync_queue.js';
+import { messageTimestamp, timestampCorrections, queueDetail } from '../shared/model/message_timestamps.js';
 import { sanitize } from '../shared/ui/el.js';
 
 export const defaultMonitoring = () => ({enabled:false, all_messages:false, channels:['telegram','browser'], waiting_them_ms:null, waiting_us_ms:null, preview:false});

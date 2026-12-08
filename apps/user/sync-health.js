@@ -1,4 +1,4 @@
-import { queueBreakdown } from '../../shared/model/sync_queue.js';
+import { queueBreakdown } from '../../shared/model/message_timestamps.js';
 // Format only aggregate diagnostics; never display credentials or message data.
 export function syncHealthText(health, now = Date.now()) {
   if (!health || typeof health !== 'object' || !Number.isFinite(health.updated_at)) {

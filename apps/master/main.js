@@ -1,4 +1,3 @@
-import { queueBreakdown } from '../../shared/model/sync_queue.js';
 import { mergeReceipts, paintReceipt, MESSAGE_RECEIPT_TYPE } from '../../shared/model/message_receipts.js';
 // apps/master/main.js — read-only manager console (PLAN-MASTER-SYNC.md §6.4).
 //
@@ -43,7 +42,7 @@ import { createCRMView } from './crm-view.js';
 import { createCRMMembers } from './crm-members.js';
 import { createCRMBatches } from './crm-batches.js';
 import { PLATFORM_ICON, PLATFORM_LABEL } from '../../shared/model/source_catalog.js';
-import { messageTimestamp, timestampCorrections, CORRECTION_TYPE } from '../../shared/model/message_timestamps.js';
+import { messageTimestamp, timestampCorrections, CORRECTION_TYPE, queueBreakdown } from '../../shared/model/message_timestamps.js';
 // shared/model/attention.js is a zero-import leaf (no shared/ui/* import
 // chain) — the one allowed Triage Rail import here. See apps/master/CLAUDE.md.
 import { initials, indicatorsFor, pendingDrafts, clusterFeed } from '../../shared/model/attention.js';

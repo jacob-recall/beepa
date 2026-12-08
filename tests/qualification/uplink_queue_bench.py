@@ -23,10 +23,21 @@ db.commit()
 query = """UPDATE mirror_lifecycle SET status='live' WHERE status='history'
            AND NOT EXISTS (SELECT 1 FROM pending_events p WHERE p.local_room_id=mirror_lifecycle.local_room_id)
            AND NOT EXISTS (SELECT 1 FROM history_jobs h WHERE h.local_room_id=mirror_lifecycle.local_room_id AND h.status='discover')"""
-samples = []
-for _ in range(31):
-    start = time.perf_counter()
-    assert db.execute(query).rowcount == 424
-    samples.append((time.perf_counter() - start) * 1000)
-    db.rollback()
-print('849 rooms, completion step ms', 'p50', round(statistics.median(samples), 3), 'p95', round(sorted(samples)[29], 3))
+def measure():
+    samples = []
+    for _ in range(31):
+        start = time.perf_counter()
+        assert db.execute(query).rowcount == 424
+        samples.append((time.perf_counter() - start) * 1000)
+        db.rollback()
+    return statistics.median(samples), sorted(samples)[29]
+
+
+indexed = measure()
+# Same populated tables, same result, planner from the previous release.
+db.execute('DROP INDEX pending_events_room')
+db.execute('DROP INDEX discovering_room')
+baseline = measure()
+for name, (p50, p95) in [('previous', baseline), ('indexed', indexed)]:
+    print(name, '849 rooms, completion step ms', 'p50', round(p50, 3), 'p95', round(p95, 3))
+print('median speedup', round(baseline[0] / indexed[0], 1))

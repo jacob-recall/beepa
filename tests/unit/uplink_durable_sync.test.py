@@ -371,6 +371,66 @@ class DurableSyncTests(unittest.TestCase):
         self.assertEqual(self.u.db.execute('SELECT count(*) FROM pending_events').fetchone()[0], 0)
         self.assertFalse(self.u.meta_get('last_delivery_success'))
 
+    def test_exact_receipt_repair_retires_only_confirmed_targets_and_preserves_evidence(self):
+        self.seed()
+        db = self.u.db
+        samples = {
+            '$missing': None,
+            '$sticker': {'type': 'm.sticker'},
+            '$hollow': {'type': 'm.room.message', 'content': {}},
+            '$redacted': {'type': 'm.room.message', 'unsigned': {'redacted_because': {'type':'m.room.redaction'}}},
+            '$valid': message('$valid'),
+            '$context': {'room_id':'!wrong:local', 'type':'m.sticker'},
+            '$refused': message('$refused'),
+        }
+        for target in samples:
+            self.u.queue_message_receipts(ROOM, MIRROR, {'ephemeral': {'events': [{'type': 'm.receipt', 'content': {
+                target: {'m.read': {'@peer:local': {'ts':100}}}}}]}})
+        self.u.enqueue_events(ROOM, MIRROR, [samples['$refused']])
+        db.execute("UPDATE pending_events SET error='ambiguous_credentials' WHERE local_event_id='$refused'")
+        probed = []
+        def local(method, path, *args, **kw):
+            if '/event/' in path:
+                eid = urllib.parse.unquote(path.rsplit('/',1)[-1])
+                probed.append(eid)
+                if samples[eid] is None:
+                    raise urllib.error.HTTPError('',404,'absent',{},None)
+                return dict(samples[eid],event_id=eid)
+            return self.local(method,path,*args,**kw)
+        self.u.local = local
+        def probe():
+            self.u._next_receipt_probe = 0
+            uplink.message_receipts.recover_target(self.u)
+        self.u.schedule_history(ROOM,MIRROR)
+        probe()
+        db.execute("UPDATE history_jobs SET status='queued'")
+        self.u.cfg.backfill=10
+        probe()
+        self.u.cfg.backfill=0
+        self.level='private'
+        probe()
+        self.assertEqual(probed, [])
+        self.level='share'
+        for _ in range(10):
+            probe()
+        self.assertCountEqual(probed, [k for k in samples if k!='$refused'])
+        self.assertFalse(self.calls)
+        self.assertEqual(dict(db.execute('SELECT target,target_issue FROM message_receipts WHERE dirty=0')),
+                         {'$redacted':'redacted','$sticker':'unsupported'})
+        self.assertEqual(self.u.sync_health()['receipts_unmirrorable'], 2)
+        self.assertEqual(dict(db.execute('SELECT local_event_id,error FROM pending_events')),
+                         {'$refused':'ambiguous_credentials','$valid':None})
+        self.u.db.close()
+        self.u.db = self.u._open_db(self.u.cfg.db_path)
+        probe()
+        self.assertEqual(len(probed), 6, 'backoff survives restart')
+        self.u.deliver_pending()
+        uplink.message_receipts.flush(self.u)
+        self.assertEqual(len([p for m,p,b in self.calls if '/com.jkali.message_receipt/' in p]),1)
+        self.u.record_delivery(MIRROR,'$sticker','$later')
+        self.assertEqual(self.u.sync_health()['receipts_unmirrorable'],1)
+        self.assertEqual(self.u.db.execute("SELECT dirty,read FROM message_receipts WHERE target='$sticker'").fetchone(),(1,1))
+
     def test_limited_batch_records_gap_before_advancing_ingestion_offline(self):
         self.seed()
         self.u.meta_set('sync_since', 'old-sync')

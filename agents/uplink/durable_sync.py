@@ -95,6 +95,13 @@ def install_schema(db):
                                    ('error', 'TEXT')):
             if column not in columns:
                 db.execute('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' ' + definition)
+    columns = {row[1] for row in db.execute('PRAGMA table_info(message_receipts)')}
+    if 'target_issue' not in columns:
+        db.execute('ALTER TABLE message_receipts ADD COLUMN target_issue TEXT')
+    if 'probe_after' not in columns:
+        db.execute('ALTER TABLE message_receipts ADD COLUMN probe_after INTEGER NOT NULL DEFAULT 0')
+    db.execute('CREATE INDEX IF NOT EXISTS terminal_receipt_target ON message_receipts(master_room_id,target) '
+               'WHERE target_issue IS NOT NULL')
     # Only the first migration may adopt the old global map. New generations
     # never consult it, so a Private -> Share transition replays retained history.
     if not db.execute("SELECT 1 FROM meta WHERE k='durable_schema_adopted'").fetchone():
@@ -397,6 +404,9 @@ class DurableSync:
     def record_delivery(self, master_room, event_id, master_event_id):
         self.db.execute('INSERT OR REPLACE INTO delivery_map VALUES (?,?,?)',
                         (master_room, event_id, master_event_id))
+        if master_event_id:
+            self.db.execute('UPDATE message_receipts SET target_issue=NULL,dirty=1,probe_after=0 '
+                            'WHERE master_room_id=? AND target=? AND target_issue IS NOT NULL', (master_room, event_id))
         self.db.commit()
 
     def claim_delivery(self, master_room, event_id):
@@ -690,6 +700,8 @@ class DurableSync:
         dirty, waiting = self.db.execute("SELECT count(*),count(*) FILTER (WHERE NULLIF(mapped,'') IS NULL) FROM dirty_receipt_targets").fetchone()
         counts['receipts_pending'] = self.db.execute('SELECT count(*) FROM receipt_outbox WHERE dirty=1').fetchone()[0] + dirty
         counts['receipts_waiting_mapping'] = waiting
+        counts['receipts_unmirrorable'] = self.db.execute(
+            'SELECT count(*) FROM message_receipts WHERE target_issue IS NOT NULL').fetchone()[0]
         counts['history_pages_pending'] = self.db.execute("SELECT count(*) FROM history_jobs WHERE status='discover'").fetchone()[0]
         counts['history_incomplete'] = self.db.execute("SELECT count(*) FROM history_jobs WHERE status='incomplete'").fetchone()[0]
         counts['revocations_pending'] = self.db.execute("SELECT count(*) FROM mirror_lifecycle WHERE status='revoking'").fetchone()[0]
@@ -779,7 +791,7 @@ class DurableSync:
     # Written at most once a minute and only when something changed; any
     # failure is swallowed (diagnostics never block delivery).
     HEALTH_TO_MASTER_FIELDS = ('pending_events', 'live_pending', 'history_pending', 'relations_pending',
-                               'proposal_pending', 'media_retry', 'receipts_pending', 'receipts_waiting_mapping', 'history_pages_pending',
+                               'proposal_pending', 'media_retry', 'receipts_pending', 'receipts_waiting_mapping', 'receipts_unmirrorable', 'history_pages_pending',
                                'history_incomplete', 'revocations_pending', 'delivery_incomplete',
                                'delivery_refused', 'last_ingestion', 'last_delivery', 'oldest_pending_ts',
                                'scheduled_pending', 'scheduled_held', 'oldest_scheduled_ts',

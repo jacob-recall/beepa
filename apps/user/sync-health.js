@@ -8,6 +8,7 @@ export function syncHealthText(health, now = Date.now()) {
   const queues = queueBreakdown(health);
   const counts = [
     ...(queues ? [] : [['pending_events', 'messages queued'], ['receipts_pending', 'receipt updates queued']]), ['proposal_pending', 'Direct requests queued'], ['media_retry', 'attachments retrying'],
+    ['receipts_unmirrorable', 'receipts with redacted or unsupported targets'],
     ['history_pages_pending', 'history scans pending'], ['revocations_pending', 'sharing changes pending'],
     ['retired_revocations_pending', 'previous connection changes pending'],
     ['delivery_refused', 'messages the organization server refused (kept, not retried)'],

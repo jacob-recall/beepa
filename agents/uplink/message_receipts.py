@@ -1,4 +1,6 @@
 """Exact target receipt evidence. No message bodies, tokens or receipt-time inference."""
+import time
+import urllib.error
 import urllib.parse
 
 TYPE = 'com.jkali.message_receipt'
@@ -71,7 +73,10 @@ def queue(uplink, room, master, section):
             read=CASE WHEN master_room_id=excluded.master_room_id THEN max(read,excluded.read) ELSE excluded.read END, delivered=CASE WHEN master_room_id=excluded.master_room_id THEN max(delivered,excluded.delivered) ELSE excluded.delivered END,
             teammate_read=CASE WHEN master_room_id=excluded.master_room_id THEN max(teammate_read,excluded.teammate_read) ELSE excluded.teammate_read END, sent=CASE WHEN master_room_id=excluded.master_room_id THEN max(sent,excluded.sent) ELSE excluded.sent END,
             failed=CASE WHEN master_room_id=excluded.master_room_id THEN max(failed,excluded.failed) ELSE excluded.failed END,
-            dirty=1 WHERE master_room_id!=excluded.master_room_id OR excluded.read>read
+            probe_after=CASE WHEN master_room_id=excluded.master_room_id THEN probe_after ELSE 0 END,
+            target_issue=CASE WHEN master_room_id=excluded.master_room_id THEN target_issue ELSE NULL END,
+            dirty=CASE WHEN master_room_id!=excluded.master_room_id OR target_issue IS NULL THEN 1 ELSE 0 END
+            WHERE master_room_id!=excluded.master_room_id OR excluded.read>read
               OR excluded.delivered>delivered OR excluded.teammate_read>teammate_read
               OR excluded.sent>sent OR excluded.failed>failed''',
             (room, master, target, *flags))
@@ -123,3 +128,67 @@ def flush(uplink):
         published += 1
         if published == 32:
             uplink._wake_streams = {'local', 'master'}
+
+
+def recover_target(uplink):
+    """Probe one missing target after ordinary, unlimited history discovery finishes."""
+    if uplink.cfg.backfill:
+        return
+    now = int(time.time())
+    if now < getattr(uplink, '_next_receipt_probe', 0):
+        return
+    uplink._next_receipt_probe = now + 10
+    row = uplink.db.execute("""
+        SELECT r.local_room_id,r.master_room_id,r.target,p.error
+        FROM dirty_receipt_targets r
+        JOIN history_jobs h ON h.master_room_id=r.master_room_id AND h.local_room_id=r.local_room_id
+          AND h.boundary='full' AND h.direction='up' AND h.status='queued'
+        LEFT JOIN pending_events p ON p.master_room_id=r.master_room_id AND p.local_event_id=r.target
+        WHERE NULLIF(r.mapped,'') IS NULL AND r.probe_after<=?
+          AND (p.local_event_id IS NULL OR p.error IN ('redacted','source_unavailable'))
+          AND NOT EXISTS (SELECT 1 FROM history_jobs g WHERE g.local_room_id=r.local_room_id AND g.status='discover')
+        ORDER BY r.probe_after,r.receipt_row LIMIT 1""", (now,)).fetchone()
+    if not row:
+        return
+    room, master, target, prior_error = row
+    current = uplink.mirror_for(room)
+    if (not current or current[0] != master or uplink.mirror_status(room) == 'revoking'
+            or not uplink.active_link_for_dispatch() or uplink.archive_level(room) not in ('share', 'direct')):
+        return
+
+    # A previous delivery may have retired a hollow message without proving a
+    # native redaction. Read the exact source event before classifying either.
+    path = '/_matrix/client/v3/rooms/' + urllib.parse.quote(room, safe='') + '/event/' + urllib.parse.quote(target, safe='')
+    # Move past a transient failure on this target even after a worker restart.
+    uplink.db.execute('UPDATE message_receipts SET probe_after=? WHERE local_room_id=? AND master_room_id=? AND target=?',
+                      (now + 60, room, master, target))
+    uplink.db.commit()
+    try:
+        event = uplink.local('GET', path, timeout=5)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (403, 404):
+            raise
+        event = None
+    issue = None
+    if (isinstance(event, dict) and event.get('event_id') == target
+            and event.get('room_id', room) == room):
+        kind = event.get('type')
+        unsigned = event.get('unsigned')
+        content = event.get('content')
+        if event.get('redacted_because') or (isinstance(unsigned, dict) and unsigned.get('redacted_because')):
+            issue = 'redacted'
+        elif kind == 'm.sticker' or ('state_key' in event and isinstance(kind, str)):
+            issue = 'unsupported'
+        elif ((kind == 'm.room.message' and isinstance(content, dict) and isinstance(content.get('msgtype'), str))
+              or kind == 'm.room.redaction'):
+            # Existing refusals/ambiguous sends cannot enter this path. Use the
+            # normal durable archive, which rechecks permissions before sending.
+            if prior_error:
+                uplink.db.execute('UPDATE pending_events SET error=NULL,priority=10 WHERE master_room_id=? '
+                                  'AND local_event_id=? AND error=?', (master, target, prior_error))
+            uplink.enqueue_events(room, master, [event], priority=10)
+            uplink._wake_streams = {'local', 'master'}
+    uplink.db.execute('UPDATE message_receipts SET target_issue=?,dirty=?,probe_after=? '
+                      'WHERE local_room_id=? AND master_room_id=? AND target=?',
+                      (issue, int(issue is None), now + 3600, room, master, target))
+    uplink.db.commit()

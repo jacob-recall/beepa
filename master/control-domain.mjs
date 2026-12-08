@@ -632,7 +632,7 @@ export function accountHealth(health, now=Date.now()) {
       else native_status=native_pending>0?'incomplete':native_pending===0?'ok':'unknown';
     }
   }
-  return {checked_at:now,master:{status,reported_at,ingestion_at,delivery_at,queued,receipts,media,incomplete,history,history_incomplete,error_count:errors,queue_detail},
+  return {checked_at:now,master:{status,reported_at,ingestion_at,delivery_at,queued,receipts,media,incomplete,history,history_incomplete,error_count:errors,queue_detail,receipts_unmirrorable:count(health?.receipts_unmirrorable)},
     imessage:{status:native_status,reported_at:native_at,pending:native_pending,refused:native_refused,
       retryable:detailed?retryable:null,source_unavailable:detailed?unavailable:null,
       attachment_unavailable:detailed&&count(native?.inbound_attachment_unavailable)<=retryable?count(native?.inbound_attachment_unavailable):null,

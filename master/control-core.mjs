@@ -805,6 +805,7 @@ export class ControlCore {
           lines.push(`Receipts: ${q.receipts_ready} queued · ${q.receipts_waiting} awaiting a mirrored message.`);
         }else lines.push('Last reported queue: '+(m.queued??'?')+' updates · '+(m.receipts??'?')+' receipts.');
       }
+      if(m.receipts_unmirrorable>0)lines.push('Receipts with redacted or unsupported targets: '+m.receipts_unmirrorable+'.');
       if(m.media>0)lines.push('Attachments still transferring: '+m.media+'.');
       if(n.retryable>0)lines.push('Imports waiting to retry: '+n.retryable+(n.attachment_unavailable>0?' ('+n.attachment_unavailable+' waiting for attachment files)':'')+'.');
       if(n.source_unavailable>0)lines.push('Messages unavailable from the native source: '+n.source_unavailable+'; checked again with backoff.');

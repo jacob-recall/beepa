@@ -3910,6 +3910,7 @@ class Uplink(durable_sync.DurableSync):
                 self.run_stage("proposal_status", lambda: relay_proposal_status(self))
                 self.run_stage("crm_control", self.crm_master_once)
                 self.run_stage("history", self.history_slice)
+                self.run_stage("receipt_recovery", lambda: message_receipts.recover_target(self))
                 self.run_stage("conversation_tracking", self.conversation_tracking_once)
                 self.run_stage("media", self.retry_media_slice)
                 last_contacts = getattr(self, "_last_contacts", float("-inf"))

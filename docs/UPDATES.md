@@ -27,6 +27,13 @@ view changes what the operator sees. The source sharing policy controls which
 rooms are archived. The oldest queued message timestamp is its original source
 date. It cannot tell you how long the worker has held it.
 
+On sources configured to archive all shared history, the worker checks at most
+one missing receipt target every ten seconds after the room's history scan has
+finished. An exact, recoverable message goes through normal archive delivery.
+A confirmed redaction or unsupported sticker/state event is counted separately.
+Unavailable targets retain their evidence and are checked again after an hour.
+Capped archives keep their configured history limit.
+
 Release 0.3.8 fixes confirmation of multiple conversation alerts in one canonical
 list. Independent watches no longer invalidate each other; real policy/reminder
 changes still require a fresh review. Same-name threads have distinct review

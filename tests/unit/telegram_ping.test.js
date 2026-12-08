@@ -38,6 +38,13 @@ const h=acceptanceFixture();try{
  assert.match(h.sent[0].text,/David\nMaster link: Connected/);assert.match(h.sent[0].text,/iMessage: Reading Messages/);assert.match(h.sent[0].text,/1d ago/);
  assert(!/[@!$]|Off ago|\d{4}-\d\d-\d\dT/.test(h.sent[0].text));
  await h.ask('/ping@fixture_bot all','ping-all');assert.match(h.sent.at(-1).text,/Offline\nMaster link: Status unavailable/);
+ const waiting={...healthy,live_pending:0,history_pending:0,relations_pending:0,receipts_pending:550,receipts_waiting_mapping:550};
+ assert.equal(accountHealth(waiting,now).master.status,'waiting_mapping');
+ assert.equal(accountHealth({...waiting,receipts_waiting_mapping:551},now).master.status,'catching_up');
+ h.domain.health.set('@david:fixture',waiting);
+ await h.ask('/ping David','ping-waiting');
+ assert.match(h.sent.at(-1).text,/Connected, waiting for receipt targets/);
+ assert.match(h.sent.at(-1).text,/Receipts: 0 queued · 550 awaiting a mirrored message/);
  h.domain.health.set('@elliot:fixture',{...healthy,imessage:{updated_at:now,poll_ok:true,inbound_pending:3,inbound_retryable:1,inbound_source_unavailable:2,inbound_attachment_unavailable:1,inbound_deferred:3,inbound_refused_components:7}});
  await h.ask('/ping Elliot','ping-reasons');
  assert.match(h.sent.at(-1).text,/Imports waiting to retry: 1 \(1 waiting for attachment files\)/);
@@ -53,3 +60,18 @@ const h=acceptanceFixture();try{
  assert.equal(h.writes.length,0,'pings cannot send a native message');
 }finally{h.close();}
 console.log('Ping: idle/stale/stalled/backlog/native health, malformed evidence, names, ambiguity, scope and no model/native sends passed.');
+
+// The same account health expressed in either wire time unit must classify
+// identically across the heartbeat boundary, independently of last delivery age.
+for (const seconds of [0,1,59,419,420,421,479,480,481,86400]) {
+  for (const idleDays of [0,1,7,90]) {
+    for (const connected of [true,false]) {
+      const expected = seconds >= 420 ? 'stale' : connected ? 'ok' : 'disconnected';
+      for (const divisor of [1,1000]) {
+        const report = {...healthy, connected, updated_at:(now-seconds*1000)/divisor,
+          last_delivery:(now-idleDays*86400000)/divisor};
+        assert.equal(accountHealth(report,now).master.status,expected);
+      }
+    }
+  }
+}

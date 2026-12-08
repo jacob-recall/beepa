@@ -792,13 +792,19 @@ export class ControlCore {
   }
   pingText(result){
     const ago=ts=>{if(ts===null)return 'unavailable';const seconds=Math.max(0,Math.floor((result.checked_at-ts)/1000));return seconds<60?'just now':seconds<3600?Math.floor(seconds/60)+'m ago':seconds<86400?Math.floor(seconds/3600)+'h ago':Math.floor(seconds/86400)+'d ago';};
-    const masterLabels={ok:'Connected; no queued updates',unknown:'Status unavailable',stale:'No recent heartbeat — updates may be delayed',disconnected:'Disconnected',stalled:'Source sync has stopped advancing',error:'Sync reports an error',catching_up:'Catching up'};
+    const masterLabels={waiting_mapping:'Connected, waiting for receipt targets',ok:'Connected; no queued updates',unknown:'Status unavailable',stale:'No recent heartbeat — updates may be delayed',disconnected:'Disconnected',stalled:'Source sync has stopped advancing',error:'Sync reports an error',catching_up:'Catching up'};
     const nativeLabels={ok:'Reading Messages',unknown:'Not verified — source health is unavailable',stale:'No recent iMessage heartbeat',error:'Messages import is failing',retrying:'Retrying incomplete imports',incomplete:'Reading Messages; unresolved imports remain'};
     const blocks=result.accounts.map(a=>{
       const m=a.master,n=a.imessage,lines=[a.account_name,'Master link: '+masterLabels[m.status]+'.',
         'Account report: '+ago(m.reported_at)+' · Last source sync: '+ago(m.ingestion_at),
         'iMessage: '+nativeLabels[n.status]+(n.reported_at?' (report '+ago(n.reported_at)+')':'')+'.'];
-      if(m.queued>0||m.receipts>0)lines.push('Last reported queue: '+(m.queued??'?')+' updates · '+(m.receipts??'?')+' receipts.');
+      if(m.queued>0||m.receipts>0){
+        const q=m.queue_detail;
+        if(q){
+          lines.push(`Messages: ${q.live} live · ${q.archive} history · ${q.relations} deferred edits/redactions.`);
+          lines.push(`Receipts: ${q.receipts_ready} queued · ${q.receipts_waiting} awaiting a mirrored message.`);
+        }else lines.push('Last reported queue: '+(m.queued??'?')+' updates · '+(m.receipts??'?')+' receipts.');
+      }
       if(m.media>0)lines.push('Attachments still transferring: '+m.media+'.');
       if(n.retryable>0)lines.push('Imports waiting to retry: '+n.retryable+(n.attachment_unavailable>0?' ('+n.attachment_unavailable+' waiting for attachment files)':'')+'.');
       if(n.source_unavailable>0)lines.push('Messages unavailable from the native source: '+n.source_unavailable+'; checked again with backoff.');

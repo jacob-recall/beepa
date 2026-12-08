@@ -3,7 +3,7 @@
 For native unread badges and master read/unread controls, follow
 [the 0.3.2 acceptance instructions](IMESSAGE-UNREAD-ROLLOUT-2026-10-19.md).
 
-For the current 0.3.8 release, bots updating Elliot's and David's installations
+For the 0.3.8 baseline, bots updating Elliot's and David's installations
 should follow [the complete October 18 rollout](PEER-ROLLOUT-2026-10-18.md).
 For already-upgraded installations, also follow the
 [iMessage importer patch supplement](IMESSAGE-IMPORTER-ROLLOUT-2026-10-18.md).
@@ -17,6 +17,15 @@ The current candidate reads state versions 1 and 2 and writes version 2. A
 For a master with the standalone Telegram worker, follow the explicit worker
 quiescence and runtime-path steps in the October 18 guide before `--apply`;
 the general updater's Compose/launch-agent stop does not cover that worker.
+
+Release 0.3.9 changes the source uplink's queue scheduler. Apply the committed
+release on each source account with the updater below. The updated master
+console and Telegram `/ping` show live updates, history, deferred relations and
+receipts waiting for a mirrored message after each source publishes its first
+new heartbeat. Older source heartbeats continue to show totals. A filtered CRM
+view changes what the operator sees. The source sharing policy controls which
+rooms are archived. The oldest queued message timestamp is its original source
+date. It cannot tell you how long the worker has held it.
 
 Release 0.3.8 fixes confirmation of multiple conversation alerts in one canonical
 list. Independent watches no longer invalidate each other; real policy/reminder

@@ -53,6 +53,69 @@ class ReceiptTest(unittest.TestCase):
         self.queue(); receipts.flush(self.u)
         self.assertEqual(self.u.master.call_count, count)
 
+    def test_waiting_targets_cannot_starve_ready_receipts_or_churn_the_database(self):
+        for i in range(550):
+            self.queue(self.receipt('$wait' + str(i)))
+        self.queue(self.receipt('$ready'))
+        self.u.record_delivery('!m:master', '$ready', '$published')
+        self.u.archive_level = Mock(return_value='share')
+        before = self.u.db.total_changes
+        receipts.flush(self.u)
+        self.assertEqual(self.u.db.total_changes - before, 1)
+        self.assertEqual(self.u.archive_level.call_count, 2)
+        self.assertTrue(self.u.master.call_args.args[1].endswith('/%24published'))
+        self.u.master.reset_mock()
+        before = self.u.db.total_changes
+        receipts.flush(self.u)
+        self.queue(self.receipt('$ready'))
+        self.assertEqual(self.u.db.total_changes, before)
+        self.u.master.assert_not_called()
+        self.u.db.close()
+        self.u.db = uplink.Uplink._open_db(self.path)
+        self.u.record_delivery('!m:master', '$wait549', '$late')
+        receipts.flush(self.u)
+        self.assertEqual(self.u.master.call_count, 1)
+        self.assertTrue(self.u.master.call_args.args[1].endswith('/%24late'))
+        self.assertEqual(self.u.db.execute('SELECT count(*) FROM dirty_receipt_targets').fetchone()[0], 549)
+
+    def test_only_current_or_adopted_generation_can_supply_target(self):
+        self.queue()
+        self.u.db.execute("INSERT INTO event_map VALUES ('$a','$legacy')")
+        self.u.record_delivery('!other:master', '$a', '$other')
+        receipts.flush(self.u)
+        self.u.master.assert_not_called()
+        self.u.db.execute("INSERT INTO legacy_mirrors VALUES ('!m:master')")
+        self.u.db.execute("INSERT INTO delivery_map VALUES ('!m:master','$a',NULL)")
+        receipts.flush(self.u)
+        self.u.master.assert_not_called()
+        self.u.db.execute("DELETE FROM delivery_map WHERE master_room_id='!m:master'")
+        receipts.flush(self.u)
+        self.assertTrue(self.u.master.call_args.args[1].endswith('/%24legacy'))
+
+    def test_full_ready_batch_wakes_both_polls_and_drains_once(self):
+        for i in range(33):
+            target = '$r' + str(i)
+            self.queue(self.receipt(target))
+            self.u.record_delivery('!m:master', target, target + 'm')
+        receipts.flush(self.u)
+        self.assertEqual(self.u.master.call_count, 32)
+        self.assertEqual(self.u._wake_streams, {'local', 'master'})
+        self.u._wake_streams.clear()
+        receipts.flush(self.u)
+        receipts.flush(self.u)
+        self.assertEqual(self.u.master.call_count, 33)
+        self.assertFalse(self.u._wake_streams)
+
+    def test_duplicate_room_state_causes_no_database_writes(self):
+        state = {'unread_count': 2, 'remote_read_ts': 3}
+        self.u._queue_read_state('!l:localhost', '!m:master', state)
+        self.u.db.execute('UPDATE receipt_outbox SET dirty=0')
+        before = self.u.db.total_changes
+        self.u._queue_read_state('!l:localhost', '!m:master', state)
+        self.assertEqual(before, self.u.db.total_changes)
+        self.u._queue_read_state('!l:localhost', '!m:master', dict(state, _native_changed=True))
+        self.assertEqual(self.u.db.execute('SELECT dirty FROM receipt_outbox').fetchone()[0], 1)
+
     def test_status_trust_and_no_false_delivery(self):
         def status(sender, **extra):
             return {'timeline': {'events': [{'type': receipts.STATUS_TYPE, 'sender': sender, 'content': {

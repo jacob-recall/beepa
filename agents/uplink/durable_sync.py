@@ -40,6 +40,8 @@ def install_schema(db):
         boundary TEXT NOT NULL, cursor TEXT, anchor TEXT,
         status TEXT NOT NULL DEFAULT 'discover', count INTEGER NOT NULL DEFAULT 0,
         error TEXT, UNIQUE(master_room_id,boundary,direction));
+      CREATE INDEX IF NOT EXISTS pending_events_room ON pending_events(local_room_id);
+      CREATE INDEX IF NOT EXISTS discovering_room ON history_jobs(local_room_id) WHERE status='discover';
       CREATE TABLE IF NOT EXISTS history_refs (
         job_id TEXT NOT NULL, event_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
         origin_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(job_id,event_id));
@@ -68,6 +70,16 @@ def install_schema(db):
         teammate_read INTEGER NOT NULL DEFAULT 0, sent INTEGER NOT NULL DEFAULT 0,
         failed INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY(local_room_id,target));
+      CREATE INDEX IF NOT EXISTS dirty_message_receipts ON message_receipts(dirty) WHERE dirty=1;
+      CREATE VIEW IF NOT EXISTS dirty_receipt_targets AS
+        SELECT r.rowid AS receipt_row,r.*,
+               CASE WHEN d.local_event_id IS NOT NULL THEN d.master_event_id
+                    ELSE e.master_event_id END AS mapped
+        FROM message_receipts r
+        LEFT JOIN delivery_map d ON d.master_room_id=r.master_room_id AND d.local_event_id=r.target
+        LEFT JOIN legacy_mirrors l ON l.master_room_id=r.master_room_id
+        LEFT JOIN event_map e ON l.master_room_id IS NOT NULL AND e.local_event_id=r.target
+        WHERE r.dirty=1;
       CREATE TABLE IF NOT EXISTS receipt_outbox (
         local_room_id TEXT PRIMARY KEY, master_room_id TEXT NOT NULL,
         teammate_read_ts INTEGER NOT NULL DEFAULT 0,
@@ -430,8 +442,10 @@ class DurableSync:
                 continue
             if self.delivery_for(master_room, event_id):
                 continue
-            self.db.execute('INSERT OR IGNORE INTO pending_events '
-                            '(master_room_id,local_room_id,local_event_id,origin_ts,priority,ordinal) VALUES (?,?,?,?,?,?)',
+            self.db.execute('INSERT INTO pending_events '
+                            '(master_room_id,local_room_id,local_event_id,origin_ts,priority,ordinal) VALUES (?,?,?,?,?,?) '
+                            'ON CONFLICT(master_room_id,local_event_id) DO UPDATE SET priority=excluded.priority '
+                            'WHERE pending_events.priority=10 AND excluded.priority=0 AND pending_events.error IS NULL',
                             (master_room, room, event_id, event.get('origin_server_ts') or 0, priority, ordinal))
         # Caller can now checkpoint ingestion even when master is asleep.
         self.db.commit()
@@ -498,7 +512,13 @@ class DurableSync:
             if direction == 'up':
                 self.db.execute('INSERT OR IGNORE INTO pending_events '
                                 '(master_room_id,local_room_id,local_event_id,origin_ts,priority,ordinal) '
-                                'SELECT ?,?,event_id,origin_ts,10,ordinal FROM history_refs WHERE job_id=?', (master_room, room, jid))
+                                'SELECT ?,?,h.event_id,h.origin_ts,10,h.ordinal FROM history_refs h '
+                                'LEFT JOIN delivery_map d ON d.master_room_id=? AND d.local_event_id=h.event_id '
+                                'LEFT JOIN legacy_mirrors l ON l.master_room_id=? '
+                                'LEFT JOIN event_map e ON l.master_room_id IS NOT NULL AND e.local_event_id=h.event_id '
+                                'WHERE h.job_id=? AND NULLIF(CASE WHEN d.local_event_id IS NOT NULL THEN '
+                                "d.master_event_id ELSE e.master_event_id END,'') IS NULL",
+                                (master_room, room, master_room, master_room, jid))
             else:
                 # Gap/history proposals ALWAYS use the cold-start gate. They
                 # cannot turn into external sends even when timestamp is fresh.
@@ -509,6 +529,7 @@ class DurableSync:
         else:
             self.db.execute('UPDATE history_jobs SET cursor=?,count=? WHERE job_id=?', (end, count, jid))
         self.db.commit()
+        self._wake_streams = {'local', 'master'}
 
     def deliver_pending(self):
         """Bounded delivery independent of ingestion and contact-store health."""
@@ -519,6 +540,13 @@ class DurableSync:
         for room, master_room, event_id in rows:
             if time.monotonic() - started >= 5:
                 break
+            # Old queues and a restart after a confirmed PUT can retain an
+            # already mapped reference. Clearing it needs no network call.
+            if self.delivery_for(master_room, event_id):
+                self.db.execute('DELETE FROM pending_events WHERE master_room_id=? AND local_event_id=?', (master_room, event_id))
+                self.db.commit()
+                self._wake_streams = {'local', 'master'}
+                continue
             if not self.active_link_for_dispatch():
                 return
             active = self.mirror_for(room)
@@ -581,6 +609,7 @@ class DurableSync:
             self.db.execute('DELETE FROM pending_events WHERE master_room_id=? AND local_event_id=?', (master_room, event_id))
             self.db.commit()
             self.meta_set('last_delivery_success', str(int(time.time())))
+            self._wake_streams = {'local', 'master'}
         self.db.execute("UPDATE mirror_lifecycle SET status='live' WHERE status='history' "
                         "AND NOT EXISTS (SELECT 1 FROM pending_events p WHERE p.local_room_id=mirror_lifecycle.local_room_id) "
                         "AND NOT EXISTS (SELECT 1 FROM history_jobs h WHERE h.local_room_id=mirror_lifecycle.local_room_id AND h.status='discover')")
@@ -649,12 +678,18 @@ class DurableSync:
 
     def sync_health(self):
         counts = {}
-        for table in ('pending_events', 'proposal_pending', 'media_retry'):
+        for table in ('proposal_pending', 'media_retry'):
             counts[table] = self.db.execute('SELECT count(*) FROM ' + table).fetchone()[0]
         # Retired rows (error set) are reported under delivery_incomplete below,
         # not as queued work — otherwise a retired redaction reads as "stuck".
-        counts['pending_events'] = self.db.execute('SELECT count(*) FROM pending_events WHERE error IS NULL').fetchone()[0]
-        counts['receipts_pending'] = self.db.execute('SELECT count(*) FROM receipt_outbox WHERE dirty=1').fetchone()[0] + self.db.execute('SELECT count(*) FROM message_receipts WHERE dirty=1').fetchone()[0]
+        queues = dict(self.db.execute('SELECT priority,count(*) FROM pending_events WHERE error IS NULL GROUP BY priority'))
+        counts['pending_events'] = sum(queues.values())
+        counts['live_pending'] = queues.get(0, 0)
+        counts['history_pending'] = queues.get(10, 0)
+        counts['relations_pending'] = queues.get(20, 0)
+        dirty, waiting = self.db.execute("SELECT count(*),count(*) FILTER (WHERE NULLIF(mapped,'') IS NULL) FROM dirty_receipt_targets").fetchone()
+        counts['receipts_pending'] = self.db.execute('SELECT count(*) FROM receipt_outbox WHERE dirty=1').fetchone()[0] + dirty
+        counts['receipts_waiting_mapping'] = waiting
         counts['history_pages_pending'] = self.db.execute("SELECT count(*) FROM history_jobs WHERE status='discover'").fetchone()[0]
         counts['history_incomplete'] = self.db.execute("SELECT count(*) FROM history_jobs WHERE status='incomplete'").fetchone()[0]
         counts['revocations_pending'] = self.db.execute("SELECT count(*) FROM mirror_lifecycle WHERE status='revoking'").fetchone()[0]
@@ -743,7 +778,8 @@ class DurableSync:
     # Counts and timestamps only — no room ids, no bodies, no credentials.
     # Written at most once a minute and only when something changed; any
     # failure is swallowed (diagnostics never block delivery).
-    HEALTH_TO_MASTER_FIELDS = ('pending_events', 'proposal_pending', 'media_retry', 'receipts_pending', 'history_pages_pending',
+    HEALTH_TO_MASTER_FIELDS = ('pending_events', 'live_pending', 'history_pending', 'relations_pending',
+                               'proposal_pending', 'media_retry', 'receipts_pending', 'receipts_waiting_mapping', 'history_pages_pending',
                                'history_incomplete', 'revocations_pending', 'delivery_incomplete',
                                'delivery_refused', 'last_ingestion', 'last_delivery', 'oldest_pending_ts',
                                'scheduled_pending', 'scheduled_held', 'oldest_scheduled_ts',

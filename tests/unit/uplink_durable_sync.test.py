@@ -2,6 +2,7 @@
 """Offline lifecycle regressions: no running Matrix, contacts or real messages."""
 import io
 import json
+import random
 from pathlib import Path
 import sys
 import tempfile
@@ -166,6 +167,34 @@ class DurableSyncTests(unittest.TestCase):
         self.assertEqual(self.u.mirror_for(ROOM)[0], MIRROR)
         self.assertEqual(self.u.mirror_status(ROOM), 'linking')
 
+    def test_generated_replay_with_hollow_messages_and_duplicate_pages(self):
+        # Each redundant page and its delivery order must converge to the same
+        # destination mapping, even when a replay arrives after the first pass.
+        self.seed()
+        for seed in range(20):
+            rng = random.Random(seed)
+            ids = ['$p%d_%d' % (seed, i) for i in range(12)]
+            hollow = set(rng.sample(ids, rng.randrange(1, len(ids))))
+            events = [message(eid, i + 1) for i, eid in enumerate(ids)]
+            for event in events:
+                if event['event_id'] in hollow:
+                    event['content'] = {}
+                self.events[event['event_id']] = event
+            page = events + rng.choices(events, k=15)
+            rng.shuffle(page)
+            before = len(self.calls)
+            self.u.enqueue_events(ROOM, MIRROR, page)
+            self.u.deliver_pending()
+            self.assertEqual(self.u.sync_wait_ms('local'), 0)
+            self.assertEqual(self.u.sync_wait_ms('master'), 0)
+            self.assertEqual(self.u.sync_wait_ms('master'), self.u.cfg.sync_timeout)
+            self.assertEqual(self.u.sync_wait_ms('local'), self.u.cfg.sync_timeout)
+            self.u.enqueue_events(ROOM, MIRROR, list(reversed(page)))
+            self.u.deliver_pending()
+            delivered = [urllib.parse.unquote(path.split('/')[-1]) for _, path, _ in self.calls[before:] if '/send/' in path]
+            self.assertEqual(delivered, ['uplink_' + eid for eid in ids if eid not in hollow], seed)
+            self.assertEqual(self.u.sync_health()['pending_events'], 0)
+
     def test_reference_queue_survives_master_offline_and_private_suppresses_it(self):
         self.seed()
         event = message('$queued')
@@ -309,6 +338,38 @@ class DurableSyncTests(unittest.TestCase):
         self.assertEqual(pages, [None, 'opaque-page2'])
         sent = [urllib.parse.unquote(p.rsplit('/', 1)[1]) for _, p, _ in self.calls if '/send/' in p]
         self.assertEqual(sent, ['uplink_$old', 'uplink_$middle', 'uplink_$new'])
+
+    def test_backfill_admission_and_live_overlap_use_destination_mapping(self):
+        self.seed()
+        db = self.u.db
+        db.execute('INSERT INTO legacy_mirrors VALUES (?)', (MIRROR,))
+        db.execute("INSERT INTO event_map VALUES ('$adopted','$legacy')")
+        self.u.record_delivery(MIRROR, '$confirmed', '$done')
+        self.u.record_delivery('!previous:master', '$elsewhere', '$other')
+        ids = ['$confirmed', '$adopted', '$elsewhere', '$fresh', '$deferred', '$retired']
+        self.events = {eid: message(eid, i + 1) for i, eid in enumerate(ids)}
+        self.u.local = lambda method, path, *a, **kw: (
+            {'chunk': list(self.events.values())} if path.endswith('/messages') else self.local(method, path, *a, **kw))
+        self.u.backfill(ROOM, MIRROR)
+        self.u.history_slice()
+        self.assertEqual(dict(db.execute('SELECT local_event_id,priority FROM pending_events')),
+                         {key: 10 for key in ids[2:]})
+        db.execute("UPDATE pending_events SET priority=20 WHERE local_event_id='$deferred'")
+        db.execute("UPDATE pending_events SET error='redacted' WHERE local_event_id='$retired'")
+        self.u.enqueue_events(ROOM, MIRROR, [self.events[k] for k in ids[3:]])
+        health = self.u.sync_health()
+        self.assertEqual([health[k] for k in ('pending_events', 'live_pending', 'history_pending', 'relations_pending')], [3, 1, 1, 1])
+        self.assertEqual(health['receipts_waiting_mapping'], 0)
+        self.assertEqual(db.execute("SELECT priority,error FROM pending_events WHERE local_event_id='$retired'").fetchone(), (10,'redacted'))
+
+    def test_pre_upgrade_queue_with_confirmed_mapping_needs_no_http(self):
+        self.seed()
+        self.u.enqueue_events(ROOM, MIRROR, [message('$seen')])
+        self.u.record_delivery(MIRROR, '$seen', '$done')
+        self.u.master = self.u.local = lambda *a, **kw: self.fail('unexpected network call')
+        self.u.deliver_pending()
+        self.assertEqual(self.u.db.execute('SELECT count(*) FROM pending_events').fetchone()[0], 0)
+        self.assertFalse(self.u.meta_get('last_delivery_success'))
 
     def test_limited_batch_records_gap_before_advancing_ingestion_offline(self):
         self.seed()

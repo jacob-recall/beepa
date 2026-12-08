@@ -71,35 +71,47 @@ def queue(uplink, room, master, section):
             read=CASE WHEN master_room_id=excluded.master_room_id THEN max(read,excluded.read) ELSE excluded.read END, delivered=CASE WHEN master_room_id=excluded.master_room_id THEN max(delivered,excluded.delivered) ELSE excluded.delivered END,
             teammate_read=CASE WHEN master_room_id=excluded.master_room_id THEN max(teammate_read,excluded.teammate_read) ELSE excluded.teammate_read END, sent=CASE WHEN master_room_id=excluded.master_room_id THEN max(sent,excluded.sent) ELSE excluded.sent END,
             failed=CASE WHEN master_room_id=excluded.master_room_id THEN max(failed,excluded.failed) ELSE excluded.failed END,
-            dirty=CASE WHEN master_room_id!=excluded.master_room_id OR excluded.read>read
+            dirty=1 WHERE master_room_id!=excluded.master_room_id OR excluded.read>read
               OR excluded.delivered>delivered OR excluded.teammate_read>teammate_read
-              OR excluded.sent>sent OR excluded.failed>failed THEN 1 ELSE dirty END''',
+              OR excluded.sent>sent OR excluded.failed>failed''',
             (room, master, target, *flags))
     uplink.db.commit()
 
 
 def flush(uplink):
-    rows = uplink.db.execute('SELECT local_room_id,master_room_id,target,read,delivered,teammate_read,sent,failed '
-                             'FROM message_receipts WHERE dirty=1 ORDER BY rowid LIMIT 32').fetchall()
-    for room, master, target, read, delivered, teammate_read, sent, failed in rows:
+    # Only mapped receipts can be published. An old target on a different
+    # mirror generation cannot satisfy this join. Newly mapped targets become
+    # eligible on the next pass, including after a worker restart.
+    selection = ('SELECT receipt_row,local_room_id,master_room_id,target,read,delivered,teammate_read,sent,failed,mapped '
+                 'FROM dirty_receipt_targets ')
+    rows = uplink.db.execute(selection + "WHERE NULLIF(mapped,'') IS NOT NULL ORDER BY receipt_row LIMIT 32").fetchall()
+    # Sweep one waiting row for consent/generation cleanup. Retain unmapped
+    # evidence in place; rotating SQLite rowids for every retry caused writes
+    # and network permission checks even when none of the work could advance.
+    last = getattr(uplink, '_receipt_sweep_row', 0)
+    probe = selection + "WHERE NULLIF(mapped,'') IS NULL AND receipt_row>? ORDER BY receipt_row LIMIT 1"
+    waiting = uplink.db.execute(probe, (last,)).fetchone()
+    if not waiting and last:
+        waiting = uplink.db.execute(probe, (0,)).fetchone()
+    if waiting:
+        rows.append(waiting)
+        uplink._receipt_sweep_row = waiting[0]
+    else:
+        uplink._receipt_sweep_row = 0
+    published = 0
+    for _, room, master, target, read, delivered, teammate_read, sent, failed, mapped in rows:
         row = uplink.mirror_for(room)
         if not row or row[0] != master or uplink.mirror_status(room) == 'revoking':
-            uplink.db.execute('DELETE FROM message_receipts WHERE local_room_id=?', (room,))
+            uplink.db.execute('DELETE FROM message_receipts WHERE local_room_id=? AND master_room_id=?', (room, master))
             uplink.db.commit()
             continue
         if not uplink.active_link_for_dispatch():
             return
         if uplink.archive_level(room) not in ('share', 'direct'):
-            uplink.db.execute('DELETE FROM message_receipts WHERE local_room_id=?', (room,))
+            uplink.db.execute('DELETE FROM message_receipts WHERE local_room_id=? AND master_room_id=?', (room, master))
             uplink.db.commit()
             continue
-        mapped = uplink.delivery_for(master, target)
         if not mapped:
-            # Receipt may precede archived history. Keep it durable until mapped;
-            # rotate it so an absent/unsupported target cannot starve other rooms.
-            uplink.db.execute('UPDATE message_receipts SET rowid=(SELECT max(rowid)+1 FROM message_receipts) '
-                              'WHERE local_room_id=? AND target=?', (room, target))
-            uplink.db.commit()
             continue
         payload = dict(read=bool(read), delivered=bool(delivered), teammate_read=bool(teammate_read),
                        sent=bool(sent), failed=bool(failed and not sent and not delivered and not read))
@@ -108,3 +120,6 @@ def flush(uplink):
         uplink.db.execute('UPDATE message_receipts SET dirty=0 WHERE local_room_id=? AND target=? AND master_room_id=?',
                           (room, target, master))
         uplink.db.commit()
+        published += 1
+        if published == 32:
+            uplink._wake_streams = {'local', 'master'}

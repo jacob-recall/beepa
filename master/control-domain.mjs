@@ -7,6 +7,7 @@ import { createCRMBatches } from '../apps/master/crm-batches.js';
 import { readCRMAccount } from '../apps/master/crm-account.js';
 import { canonicalCRMJSON, applyVerifiedCRMOperation, defaultControlSettings, reminderOperationPayload } from '../shared/model/crm.js';
 import { messageTimestamp, timestampCorrections } from '../shared/model/message_timestamps.js';
+import { queueDetail } from '../shared/model/sync_queue.js';
 import { sanitize } from '../shared/ui/el.js';
 
 export const defaultMonitoring = () => ({enabled:false, all_messages:false, channels:['telegram','browser'], waiting_them_ms:null, waiting_us_ms:null, preview:false});
@@ -604,6 +605,7 @@ export function accountHealth(health, now=Date.now()) {
   const reported_at=time(health?.updated_at),ingestion_at=time(health?.last_ingestion),delivery_at=time(health?.last_delivery);
   const queued=count(health?.pending_events),receipts=count(health?.receipts_pending),incomplete=count(health?.delivery_incomplete),history=count(health?.history_pages_pending),history_incomplete=count(health?.history_incomplete);
   const media=count(health?.media_retry),errors=Array.isArray(health?.stage_errors)?health.stage_errors.length:null;
+  const queue_detail=queueDetail(health);
   let status='unknown';
   if(reported_at!==null){
     if(now-reported_at>=420000)status='stale';
@@ -611,7 +613,8 @@ export function accountHealth(health, now=Date.now()) {
     else if(health.connected===true){
       if(ingestion_at!==null&&now-ingestion_at>=420000)status='stalled';
       else if(errors>0)status='error';
-      else if(queued>0||receipts>0||media>0)status='catching_up';
+      else if(queued>0||(queue_detail?.receipts_ready??receipts)>0||media>0||history>0)status='catching_up';
+      else if(ingestion_at!==null&&errors===0&&queue_detail?.receipts_waiting>0)status='waiting_mapping';
       else if(ingestion_at!==null&&queued===0&&receipts===0&&errors===0)status='ok';
     }
   }
@@ -629,7 +632,7 @@ export function accountHealth(health, now=Date.now()) {
       else native_status=native_pending>0?'incomplete':native_pending===0?'ok':'unknown';
     }
   }
-  return {checked_at:now,master:{status,reported_at,ingestion_at,delivery_at,queued,receipts,media,incomplete,history,history_incomplete,error_count:errors},
+  return {checked_at:now,master:{status,reported_at,ingestion_at,delivery_at,queued,receipts,media,incomplete,history,history_incomplete,error_count:errors,queue_detail},
     imessage:{status:native_status,reported_at:native_at,pending:native_pending,refused:native_refused,
       retryable:detailed?retryable:null,source_unavailable:detailed?unavailable:null,
       attachment_unavailable:detailed&&count(native?.inbound_attachment_unavailable)<=retryable?count(native?.inbound_attachment_unavailable):null,

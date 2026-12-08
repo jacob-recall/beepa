@@ -2725,6 +2725,15 @@ class Uplink(durable_sync.DurableSync):
             posted += 1
         return posted
 
+    def sync_wait_ms(self, stream):
+        # Each stream gets one nonblocking poll after proven archive progress.
+        # Independent hints let both sides keep ingesting while catch-up runs.
+        ready = getattr(self, '_wake_streams', None)
+        if ready and stream in ready:
+            ready.remove(stream)
+            return 0
+        return self.cfg.sync_timeout
+
     def pull_proposals(self):
         """One non-blocking master /sync of the proposals room; forward new ones.
 
@@ -2759,7 +2768,7 @@ class Uplink(durable_sync.DurableSync):
         # Long-poll (not timeout=0): a manager proposal arriving mid-poll returns
         # immediately, so down-direction latency is ~the LOCAL tail's poll, not
         # a full loop period. Same duration as the local tail (see module doc).
-        query = {"timeout": str(self.cfg.sync_timeout), "filter": flt}
+        query = {"timeout": str(self.sync_wait_ms("master")), "filter": flt}
         if since:
             query["since"] = since
         data = self.master("GET", "/_matrix/client/v3/sync", query=query,
@@ -3576,7 +3585,7 @@ class Uplink(durable_sync.DurableSync):
         old_unread = self.db.execute('SELECT master_room_id,unread_count FROM room_unread WHERE local_room_id=?',
                                      (local_room_id,)).fetchone()
         unread_changed = bool(state.get('_native_changed')) or (unread is not None and old_unread != (master_room_id, unread))
-        if unread is not None:
+        if unread is not None and old_unread != (master_room_id, unread):
             self.db.execute('INSERT OR REPLACE INTO room_unread VALUES (?,?,?)', (local_room_id, master_room_id, unread))
         self.db.execute('''INSERT INTO receipt_outbox (local_room_id,master_room_id,teammate_read_ts,remote_read_ts,dirty) VALUES (?,?,?,?,1)
             ON CONFLICT(local_room_id) DO UPDATE SET
@@ -3584,11 +3593,10 @@ class Uplink(durable_sync.DurableSync):
                 THEN max(teammate_read_ts,excluded.teammate_read_ts) ELSE excluded.teammate_read_ts END,
               remote_read_ts=CASE WHEN master_room_id=excluded.master_room_id
                 THEN max(remote_read_ts,excluded.remote_read_ts) ELSE excluded.remote_read_ts END,
-              dirty=CASE WHEN master_room_id!=excluded.master_room_id
-                OR ?
-                OR excluded.teammate_read_ts>teammate_read_ts OR excluded.remote_read_ts>remote_read_ts
-                THEN 1 ELSE dirty END,
-              master_room_id=excluded.master_room_id''', (local_room_id, master_room_id, teammate, remote, int(unread_changed)))
+              dirty=1, master_room_id=excluded.master_room_id
+              WHERE master_room_id!=excluded.master_room_id OR ?
+                OR excluded.teammate_read_ts>teammate_read_ts OR excluded.remote_read_ts>remote_read_ts''',
+            (local_room_id, master_room_id, teammate, remote, int(unread_changed)))
         self.db.commit()
 
     def flush_read_state(self):
@@ -3637,7 +3645,7 @@ class Uplink(durable_sync.DurableSync):
     def tail_once(self):
         """One /sync of the LOCAL hs; forward new events in shared mirror rooms."""
         since = self.meta_get("sync_since")
-        query = {"timeout": str(self.cfg.sync_timeout)}
+        query = {"timeout": str(self.sync_wait_ms("local"))}
         if since:
             query["since"] = since
         data = self.local("GET", "/_matrix/client/v3/sync", query=query,

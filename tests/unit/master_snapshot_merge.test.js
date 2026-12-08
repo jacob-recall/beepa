@@ -93,3 +93,8 @@ assert.equal(hopLagMs({ origin_server_ts: 5, content: { 'com.jkali.hops': { loca
 assert.equal(medianLagMs([{ lastLagMs: 900 }, { lastLagMs: null }, { lastLagMs: 100 }, { lastLagMs: 300 }]), 300);
 assert.equal(medianLagMs([]), null);
 console.log('master_snapshot_merge.test.js: ok');
+
+const splitHealth = {updated_at:1000, pending_events:12, live_pending:1, history_pending:11,
+  relations_pending:0, receipts_pending:550, receipts_waiting_mapping:550};
+assert.match(healthText(splitHealth,1000000), /1 live updates · 11 history updates · 550 receipts awaiting a mirrored message/);
+assert.match(healthText({...splitHealth,receipts_waiting_mapping:551},1000000), /12 queued · 550 receipt updates queued/);
